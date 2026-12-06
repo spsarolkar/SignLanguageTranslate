@@ -7,29 +7,18 @@ struct MainNavigationView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(DownloadManager.self) private var downloadManager
 
-    @State private var selectedSection: NavigationSection? = .datasets
-    @State private var selectedDataset: Dataset?
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var navigation: NavigationState
     @State private var showingDownloadsSheet = false
 
+    @MainActor
+    init(navigation: NavigationState? = nil) {
+        _navigation = State(initialValue: navigation ?? NavigationState())
+    }
+
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            SidebarView(
-                selectedSection: $selectedSection,
-                activeDownloadCount: downloadManager.activeCount
-            )
-        } content: {
-            ContentColumnView(
-                selectedSection: selectedSection,
-                selectedDataset: $selectedDataset
-            )
-        } detail: {
-            DetailColumnView(
-                selectedSection: selectedSection,
-                selectedDataset: selectedDataset
-            )
+        GeometryReader { geometry in
+            NavigationColumns(navigation: navigation, width: geometry.size.width)
         }
-        .navigationSplitViewStyle(.balanced)
         .overlay(alignment: .bottom) {
             DownloadNotificationBanner(isPresented: $showingDownloadsSheet)
                 .animation(.easeInOut, value: downloadManager.isDownloading)
@@ -48,6 +37,54 @@ struct MainNavigationView: View {
                     }
             }
         }
+    }
+}
+
+/// Initialize column visibility from the parent's proposal before UIKit creates
+/// the split controller. Updating it during the split's first layout can be
+/// overwritten by UIKit's initial display-mode negotiation.
+private struct NavigationColumns: View {
+    @Environment(DownloadManager.self) private var downloadManager
+    @Bindable var navigation: NavigationState
+    let width: CGFloat
+    @State private var presentation: NavigationPresentation
+
+    init(navigation: NavigationState, width: CGFloat) {
+        self.navigation = navigation
+        self.width = width
+        var initial = NavigationPresentation()
+        initial.resize(to: width)
+        _presentation = State(initialValue: initial)
+    }
+
+    var body: some View {
+        NavigationSplitView(columnVisibility: Binding(
+            get: { presentation.adapting(to: width).visibility },
+            set: { presentation.resize(to: width); presentation.visibility = $0 }
+        ), preferredCompactColumn: Binding(
+            get: { presentation.adapting(to: width).compactColumn },
+            set: { presentation.resize(to: width); presentation.compactColumn = $0 }
+        )) {
+            SidebarView(
+                selectedSection: Binding(
+                    get: { navigation.selectedSection },
+                    set: { navigation.selectSection($0); presentation.selectSection() }
+                ),
+                activeDownloadCount: downloadManager.activeCount
+            )
+            .navigationSplitViewColumnWidth(min: Metrics.sidebarMinWidth, ideal: Metrics.sidebarWidth, max: Metrics.sidebarMaxWidth)
+        } content: {
+            ContentColumnView(navigation: navigation, onShowWorkspace: { presentation.showWorkspace() })
+                .navigationSplitViewColumnWidth(min: Metrics.browserMinWidth, ideal: Metrics.listColumnWidth, max: Metrics.browserMaxWidth)
+        } detail: {
+            DetailColumnView(navigation: navigation, onBrowse: { presentation.browse() })
+                .navigationSplitViewColumnWidth(min: Metrics.workspaceMinWidth, ideal: Metrics.workspaceIdealWidth)
+        }
+        .id(navigation.stackGeneration)
+        .navigationSplitViewStyle(.balanced)
+        .tint(Palette.accent)
+        .onChange(of: width) { _, width in presentation.resize(to: width) }
+        .onChange(of: navigation.selectedSection) { _, _ in presentation.selectSection() }
     }
 }
 
@@ -100,6 +137,8 @@ enum NavigationSection: String, CaseIterable, Identifiable {
     MainNavigationView()
         .modelContainer(PersistenceController.preview.container)
         .environment(DownloadManager())
+        .environment(ExtractionProgressTracker())
+        .environmentObject(BatchExtractionService())
 }
 
 #Preview("Main Navigation - With Downloads") {
@@ -107,4 +146,6 @@ enum NavigationSection: String, CaseIterable, Identifiable {
     return MainNavigationView()
         .modelContainer(PersistenceController.preview.container)
         .environment(manager)
+        .environment(ExtractionProgressTracker())
+        .environmentObject(BatchExtractionService())
 }

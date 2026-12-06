@@ -1,97 +1,69 @@
 import SwiftUI
-import SwiftUI
 import SwiftData
 
-// Disambiguate SwiftUI.Label from our model's Label class
-typealias SwiftUILabel = SwiftUI.Label
-
-/// Training section content view with dataset selection and training controls
+/// Source selection only; the training workspace retains its own lifecycle.
 struct TrainingContentView: View {
-    @Environment(\.modelContext) private var modelContext
-    @Query(filter: #Predicate<Dataset> { $0.downloadedParts > 0 })
+    @Query(filter: #Predicate<Dataset> { $0.downloadedParts > 0 }, sort: \Dataset.name)
     private var availableDatasets: [Dataset]
-
-    @State private var selectedDataset: Dataset?
-    @State private var showDashboard = false
+    @Query private var videos: [VideoSample]
+    @Binding var selectedDataset: Dataset?
+    var onShowWorkspace: () -> Void = {}
 
     var body: some View {
-        List(selection: $selectedDataset) {
-            Section {
-                if availableDatasets.isEmpty {
-                    ContentUnavailableView(
-                        "No Datasets Available",
-                        systemImage: "folder.badge.questionmark",
-                        description: Text("Download a dataset first to enable training.")
-                    )
-                    .frame(minHeight: 200)
-                } else {
-                    ForEach(availableDatasets) { dataset in
-                        TrainingDatasetRow(dataset: dataset)
-                            .tag(dataset)
+        ScrollView {
+            VStack(alignment: .leading, spacing: Spacing.lg) {
+                Button(action: onShowWorkspace) {
+                    VStack(alignment: .leading, spacing: Spacing.sm) {
+                        Text("Motion experiments").font(Typo.headline).foregroundStyle(Palette.textPrimary)
+                        Text("Open the persistent queue with synthetic inputs.")
+                            .font(Typo.caption).foregroundStyle(Palette.textSecondary)
                     }
+                    .frame(maxWidth: .infinity, minHeight: Metrics.touchTarget, alignment: .leading)
+                    .browserSelectionSurface(selected: false)
                 }
-            } header: {
-                Text("Select Dataset for Training")
-            } footer: {
-                Text("Select a downloaded dataset to train the sign language recognition model.")
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open motion experiment workspace")
+                SectionHeader(eyebrow: "Training source")
+                Text("Choose local data for your next run.")
+                    .font(Typo.caption).foregroundStyle(Palette.textTertiary)
+                if availableDatasets.isEmpty {
+                    ContentUnavailableView("No Datasets Available", systemImage: "folder.badge.questionmark",
+                        description: Text("Download a dataset first to enable training."))
+                }
+                ForEach(availableDatasets) { dataset in
+                    Button { selectedDataset = dataset; onShowWorkspace() } label: {
+                        TrainingDatasetRow(dataset: dataset,
+                            videoCount: videos.lazy.filter { $0.datasetName == dataset.name }.count,
+                            selected: selectedDataset?.id == dataset.id)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
+            .padding(Spacing.lg)
         }
-        .listStyle(.insetGrouped)
+        .background(Palette.chrome)
         .navigationTitle("Training")
-        .navigationDestination(item: $selectedDataset) { dataset in
-            TrainingDashboardView(targetDataset: dataset)
-        }
-        #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
-        #endif
     }
 }
 
-/// Row displaying a dataset available for training
 struct TrainingDatasetRow: View {
     let dataset: Dataset
-
+    let videoCount: Int
+    var selected = false
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "folder.fill")
-                .font(.title2)
-                .foregroundStyle(.blue)
-                .frame(width: 40, height: 40)
-                .background(Color.blue.opacity(0.1))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(dataset.name)
-                    .font(.headline)
-
-                HStack(spacing: 8) {
-                    SwiftUILabel("\(dataset.downloadedParts) parts", systemImage: "doc.zipper")
-                    SwiftUILabel("\(dataset.downloadedSamples) samples", systemImage: "video")
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: Spacing.md) {
+            HStack(spacing: Spacing.sm) {
+                Image(systemName: "folder").foregroundStyle(Palette.accent)
+                Text(dataset.name).font(Typo.headline).foregroundStyle(Palette.textPrimary)
+                Spacer(minLength: 0)
+                if selected { Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.accent) }
             }
-
-            Spacer()
-
-            Image(systemName: "chevron.right")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
+            Text("\(videoCount.formatted()) local clips")
+                .font(Typo.monoCaption).foregroundStyle(Palette.textSecondary)
+            Text("\(dataset.downloadedParts.formatted()) downloaded parts")
+                .font(Typo.monoCaption).foregroundStyle(Palette.textTertiary)
         }
-        .padding(.vertical, 4)
+        .browserSelectionSurface(selected: selected)
     }
-}
-
-#Preview("Training Content - Empty") {
-    NavigationStack {
-        TrainingContentView()
-    }
-    .modelContainer(PersistenceController.preview.container)
-}
-
-#Preview("Training Content - With Datasets") {
-    NavigationStack {
-        TrainingContentView()
-    }
-    .modelContainer(PersistenceController.preview.container)
 }

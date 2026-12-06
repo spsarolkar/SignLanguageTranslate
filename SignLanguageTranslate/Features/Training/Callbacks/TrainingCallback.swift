@@ -70,6 +70,8 @@ public struct EpochMetrics: Codable, Sendable {
     public let timestamp: Date
     public let savedCheckpoint: Bool
     public let batches: [BatchMetrics]
+    /// Effective optimizer LR before epoch callbacks, not merely configured LR.
+    public let learningRate: Float?
     
     public init(
         epoch: Int,
@@ -80,7 +82,8 @@ public struct EpochMetrics: Codable, Sendable {
         epochDuration: TimeInterval,
         timestamp: Date = Date(),
         savedCheckpoint: Bool = false,
-        batches: [BatchMetrics] = []
+        batches: [BatchMetrics] = [],
+        learningRate: Float? = nil
     ) {
         self.epoch = epoch
         self.trainLoss = trainLoss
@@ -91,6 +94,7 @@ public struct EpochMetrics: Codable, Sendable {
         self.timestamp = timestamp
         self.savedCheckpoint = savedCheckpoint
         self.batches = batches
+        self.learningRate = learningRate
     }
 }
 
@@ -145,13 +149,15 @@ public actor CallbackManager {
     }
     
     public func notifyEpochEnd(epoch: Int, metrics: EpochMetrics, run: TrainingRun) async -> CallbackAction {
+        var result = CallbackAction.continue
         for callback in callbacks {
             let action = await callback.onEpochEnd(epoch: epoch, metrics: metrics, run: run)
             if case .stopTraining = action {
-                return action
+                result = action
             }
         }
-        return .continue
+        // Finalize scheduler/checkpoint counters for this completed epoch before stopping.
+        return result
     }
     
     public func notifyBatchEnd(batch: Int, metrics: BatchMetrics, run: TrainingRun) async {

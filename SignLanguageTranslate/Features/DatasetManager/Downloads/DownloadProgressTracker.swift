@@ -128,7 +128,12 @@ final class DownloadProgressTracker {
 
     /// Formatted time remaining (e.g., "2m 30s" or "1h 15m")
     var formattedTimeRemaining: String? {
-        guard let seconds = estimatedTimeRemaining, seconds > 0, seconds.isFinite else {
+        Self.formatDuration(estimatedTimeRemaining)
+    }
+
+    /// "45s", "2m 30s" or "1h 15m"; nil for a missing, zero or non-finite value.
+    nonisolated static func formatDuration(_ seconds: TimeInterval?) -> String? {
+        guard let seconds, seconds > 0, seconds.isFinite else {
             return nil
         }
 
@@ -158,6 +163,13 @@ final class DownloadProgressTracker {
     var isActive: Bool {
         activeTaskCount > 0
     }
+
+    // MARK: - Lifecycle
+
+    /// Nothing to clean up, so the deinit does not need the main actor. An
+    /// isolated deinit crashed in the Swift runtime (SIGABRT in
+    /// swift_task_deinitOnExecutor) when the tracker was released in tests.
+    nonisolated deinit {}
 
     // MARK: - Public Methods
 

@@ -17,6 +17,8 @@ struct DatasetListView: View {
 
     @Query(sort: \Dataset.name) private var allDatasets: [Dataset]
     @Binding var selectedDataset: Dataset?
+    var onShowWorkspace: () -> Void = {}
+    @Query private var localVideos: [VideoSample]
 
     // MARK: - State
 
@@ -59,11 +61,8 @@ struct DatasetListView: View {
 
     var body: some View {
         Group {
-            if allDatasets.isEmpty {
-                DatasetListFullEmptyView(
-                    onGetStarted: initializeDefaultDatasets,
-                    onLearnMore: nil
-                )
+            if ModelQueries.isFirstRun(allDatasets) {
+                DatasetListEmptyView()
             } else if filteredDatasets.isEmpty && !searchText.isEmpty {
                 ContentUnavailableView.search(text: searchText)
             } else {
@@ -112,7 +111,7 @@ struct DatasetListView: View {
     // MARK: - Dataset List
 
     private var datasetList: some View {
-        List(selection: $selectedDataset) {
+        List {
             // Downloading section (show first if active)
             if !downloadingDatasets.isEmpty {
                 downloadingSection
@@ -133,7 +132,7 @@ struct DatasetListView: View {
                 failedSection
             }
         }
-        .listStyle(.insetGrouped)
+        .browserListChrome()
         .refreshable {
             await refreshDatasets()
         }
@@ -151,7 +150,11 @@ struct DatasetListView: View {
                         .swipeActions(edge: .leading) {
                             pauseSwipeAction(for: dataset)
                         }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            cancelSwipeAction(for: dataset)
+                        }
                 }
+
             }
         } header: {
             downloadingSectionHeader
@@ -238,44 +241,41 @@ struct DatasetListView: View {
         actionLabel: String? = nil,
         actionIcon: String? = nil
     ) -> some View {
-        DatasetSectionHeader(
-            title: type.rawValue,
-            count: count,
-            systemImage: sectionIcon(for: type),
-            isExpanded: expandedSections.contains(type),
-            action: action,
-            actionLabel: actionLabel,
-            actionIcon: actionIcon
-        )
-        .contentShape(Rectangle())
-        .onTapGesture {
-            toggleSection(type)
-        }
-    }
-
-    private func sectionIcon(for type: SectionType) -> String {
-        switch type {
-        case .available:
-            return "arrow.down.circle"
-        case .downloading:
-            return "arrow.down.circle.fill"
-        case .ready:
-            return "checkmark.circle.fill"
-        case .failed:
-            return "exclamationmark.circle.fill"
+        HStack(spacing: Spacing.xs) {
+            Button { toggleSection(type) } label: {
+                SectionHeader(eyebrow: type.rawValue, trailing: count.formatted())
+                    .frame(minHeight: Metrics.touchTarget)
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expandedSections.contains(type) ? "Expanded" : "Collapsed")
+            if let action, let actionLabel, let actionIcon {
+                Button(action: action) {
+                    Image(systemName: actionIcon)
+                        .frame(minWidth: Metrics.touchTarget, minHeight: Metrics.touchTarget)
+                }
+                .accessibilityLabel(actionLabel)
+            }
         }
     }
 
     // MARK: - Dataset Row
 
     private func datasetRow(for dataset: Dataset) -> some View {
-        DatasetRowView(
-            dataset: dataset,
-            onStartDownload: { startDownload(for: dataset) },
-            onPauseDownload: { pauseDownload(for: dataset) },
-            onCancelDownload: { cancelDownload(for: dataset) },
-            onDeleteDataset: { confirmDelete(dataset) }
-        )
+        Button { selectedDataset = dataset; onShowWorkspace() } label: {
+            DatasetRowView(
+                dataset: dataset,
+                selected: selectedDataset?.id == dataset.id,
+                localVideoCount: localVideos.lazy.filter { $0.datasetName == dataset.name }.count,
+                onStartDownload: { startDownload(for: dataset) },
+                onPauseDownload: { pauseDownload(for: dataset) },
+                onCancelDownload: { cancelDownload(for: dataset) },
+                onDeleteDataset: { confirmDelete(dataset) }
+            )
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(Palette.chrome)
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: Spacing.xs, leading: Spacing.md, bottom: Spacing.xs, trailing: Spacing.md))
     }
 
     // MARK: - Swipe Actions
@@ -297,6 +297,15 @@ struct DatasetListView: View {
         }
         .tint(.orange)
     }
+
+    private func cancelSwipeAction(for dataset: Dataset) -> some View {
+        Button(role: .destructive) {
+            cancelDownload(for: dataset)
+        } label: {
+            SwiftUI.Label("Cancel", systemImage: "xmark.circle.fill")
+        }
+    }
+
 
     private func deleteSwipeAction(for dataset: Dataset) -> some View {
         Button(role: .destructive) {
@@ -330,32 +339,22 @@ struct DatasetListView: View {
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .primaryAction) {
             Menu {
-                sortMenuContent
-            } label: {
-                SwiftUI.Label("Sort", systemImage: "arrow.up.arrow.down")
-            }
-        }
-
-        ToolbarItem(placement: .primaryAction) {
-            Button {
-                Task {
-                    await refreshDatasets()
+                Menu("Sort", systemImage: "arrow.up.arrow.down") { sortMenuContent }
+                Button {
+                    Task { await refreshDatasets() }
+                } label: {
+                    SwiftUI.Label("Refresh", systemImage: "arrow.clockwise")
                 }
+                .disabled(isRefreshing)
+                #if DEBUG
+                Button { initializeDefaultDatasets() } label: {
+                    SwiftUI.Label("Add Defaults", systemImage: "plus.circle")
+                }
+                #endif
             } label: {
-                SwiftUI.Label("Refresh", systemImage: "arrow.clockwise")
-            }
-            .disabled(isRefreshing)
-        }
-
-        #if DEBUG
-        ToolbarItem(placement: .secondaryAction) {
-            Button {
-                initializeDefaultDatasets()
-            } label: {
-                SwiftUI.Label("Add Defaults", systemImage: "plus.circle")
+                SwiftUI.Label("Dataset options", systemImage: "ellipsis.circle")
             }
         }
-        #endif
     }
 
     @ViewBuilder
@@ -454,6 +453,14 @@ struct DatasetListView: View {
         dataset.downloadedBytes = 0
         dataset.downloadedParts = 0
         dataset.statusRawValue = DownloadStatus.notStarted.rawValue
+        
+        // Cancel this dataset's unfinished parts. Completed parts are kept:
+        // cancelTask deletes a completed part's zip from disk.
+        let managerTasks = downloadManager.getTasksForDataset(dataset.name)
+            .filter { $0.status != .completed }
+        for task in managerTasks {
+            downloadManager.cancelTask(task.id)
+        }
     }
 
     private func pauseAllDownloads() {

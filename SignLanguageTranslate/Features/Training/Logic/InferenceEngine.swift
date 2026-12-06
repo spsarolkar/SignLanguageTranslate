@@ -58,7 +58,22 @@ public class InferenceEngine: ObservableObject {
 
     // MARK: - Properties
 
-    private var model: SignLanguageModel?
+    private(set) var lastForwardSeconds: Double = 0
+    private(set) var lastPreprocessingSeconds: Double = 0
+    private(set) var lastInputSHA256 = ""
+    var currentVocabularySHA256: String {
+        let ordered = vocabulary.map { labelEmbeddings[$0] ?? [] }
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        return TrainingComparisonProvenance.digest((try? encoder.encode(ordered)) ?? Data())
+    }
+    private var wrapper: SignLanguageModuleWrapper?
+    private(set) var specification: CheckpointModelSpecification?
+    public private(set) var loadedCheckpointURL: URL?
+    var isClassifier: Bool { specification?.outputMode == .classification }
+    var scoreDescription: String { isClassifier ? "Class score (softmax; uncalibrated)" : "Similarity score (not a probability)" }
+    var requiresStoredEmbeddings: Bool { !isClassifier }
+    var usesEvaluationMode: Bool { wrapper?.namedModules().allSatisfy { !$0.1.training } == true }
+    private var loadID = UUID()
     private var config: SignLanguageModelConfig?
     private var labelEmbeddings: [String: [Float]] = [:]
     private let persistence = ModelPersistence()
@@ -66,42 +81,95 @@ public class InferenceEngine: ObservableObject {
     // MARK: - Initialization
 
     public init() {}
+    nonisolated deinit {}
 
     // MARK: - Model Loading
 
-    /// Load the best trained model
+    /// Load the preferred checkpoint without guessing a model family.
     public func loadModel() async throws {
-        guard let (model, config, _) = try await persistence.loadBestModel() else {
-            // Try loading latest checkpoint
-            guard let (latestModel, latestConfig, _) = try await persistence.loadLatestCheckpoint() else {
-                throw InferenceError.modelNotLoaded
-            }
-            self.model = latestModel
-            self.config = latestConfig
-            self.isModelLoaded = true
-            print("[InferenceEngine] Loaded latest checkpoint")
-            return
+        guard let url = await persistence.preferredCheckpointURL() else {
+            unload()
+            throw InferenceError.modelNotLoaded
         }
-
-        self.model = model
-        self.config = config
-        self.isModelLoaded = true
-        print("[InferenceEngine] Loaded best model")
+        try await loadModel(from: url)
     }
 
-    /// Load model from specific checkpoint
+    func unload() {
+        loadID = UUID()
+        wrapper = nil
+        config = nil
+        specification = nil
+        loadedCheckpointURL = nil
+        isModelLoaded = false
+        lastPrediction = nil
+        clearVocabulary()
+    }
+
+    /// A failed selection must never leave a previous checkpoint usable.
     public func loadModel(from url: URL) async throws {
-        let (model, config, _) = try await persistence.loadModel(from: url)
-        self.model = model
-        self.config = config
-        self.isModelLoaded = true
+        let claim = UUID()
+        guard DeviceComputeLease.shared.acquire(claim) else { throw DeviceComputeError.busy }
+        defer { DeviceComputeLease.shared.release(claim) }
+        unload()
+        let request = loadID
+        let loadedModel: any SignLanguageModelProtocol
+        let recorded: CheckpointModelSpecification
+        switch try InferenceCheckpointFamily.read(at: url) {
+        case .visualSNN, .visualSNNV2:
+            let (model, metadata) = try VisualSNNCheckpointStore.load(metadataURL: url)
+            loadedModel = model
+            recorded = metadata.specification
+        case .bilstmV2:
+            let (model, metadata) = try BiLSTMCheckpointStore.load(metadataURL: url)
+            loadedModel = model
+            recorded = metadata.specification
+        case .transformer:
+            let (model, _, checkpoint) = try await persistence.loadModel(from: url)
+            guard let saved = checkpoint.specification else {
+                throw InferenceError.predictionFailed("Checkpoint has no verified model specification.")
+            }
+            loadedModel = model
+            recorded = saved
+        }
+        guard request == loadID, !Task.isCancelled else { throw CancellationError() }
+        let loadedWrapper = SignLanguageModuleWrapper(model: loadedModel)
+        loadedWrapper.train(false)
+        wrapper = loadedWrapper
+        specification = recorded
+        config = recorded.config
+        loadedCheckpointURL = url
+        if isClassifier { vocabulary = recorded.classNames }
+        isModelLoaded = true
+    }
+
+    /// Test uses the same persisted word targets as training, never regenerated
+    /// NaturalLanguage vectors or a vocabulary containing only the answer.
+    func configureStoredVocabulary(_ targets: [TrainingWordTarget]) throws {
+        guard isModelLoaded else { throw InferenceError.modelNotLoaded }
+        if isClassifier {
+            vocabulary = specification?.classNames ?? []
+            guard !vocabulary.isEmpty else { throw InferenceError.vocabularyEmpty }
+            return
+        }
+        clearVocabulary()
+        let all = try TrainingVocabulary(targets: targets)
+        let byWord = Dictionary(uniqueKeysWithValues: zip(all.words, all.embeddings))
+        let candidates = specification?.classNames.isEmpty == false ? specification!.classNames : all.words
+        guard !candidates.isEmpty, Set(candidates).count == candidates.count, candidates.allSatisfy({ name in
+            guard let vector = byWord[name] else { return false }
+            return vector.count == 384 && vector.allSatisfy(\.isFinite) && vector.contains { $0 != 0 }
+        }) else {
+            throw InferenceError.invalidInput("The dataset lacks stored embeddings for the checkpoint's full word vocabulary.")
+        }
+        labelEmbeddings = Dictionary(uniqueKeysWithValues: candidates.map { ($0, byWord[$0]!) })
+        vocabulary = candidates
     }
 
     // MARK: - Vocabulary Management
 
     /// Add a label to the vocabulary with its text embedding
     public func addLabel(_ label: String) async {
-        guard labelEmbeddings[label] == nil else { return }
+        guard !isClassifier, labelEmbeddings[label] == nil else { return }
 
         // Generate text embedding using NaturalLanguage
         if let embedding = generateTextEmbedding(for: label) {
@@ -120,7 +188,7 @@ public class InferenceEngine: ObservableObject {
 
     /// Load labels from a dataset
     public func loadLabelsFromDataset(_ samples: [VideoSample]) async {
-        let uniqueLabels = Set(samples.compactMap { $0.labels.first?.name })
+        let uniqueLabels = Set(samples.compactMap { $0.wordName })
         await addLabels(Array(uniqueLabels))
     }
 
@@ -132,206 +200,132 @@ public class InferenceEngine: ObservableObject {
 
     // MARK: - Prediction
 
-    /// Predict sign from pose frames
+    /// Predict from exactly the non-augmented training representation.
     public func predict(frames: [FrameFeatures], topK: Int = 5) async throws -> Prediction {
-        guard let model = model else {
-            throw InferenceError.modelNotLoaded
-        }
-
-        guard !labelEmbeddings.isEmpty else {
-            throw InferenceError.vocabularyEmpty
-        }
-
-        guard !frames.isEmpty else {
-            throw InferenceError.invalidInput("No frames provided")
-        }
-
-        await MainActor.run { isProcessing = true }
-        defer { Task { await MainActor.run { isProcessing = false } } }
-
-        // Process frames to input tensor
-        let inputTensor = try processFrames(frames)
-
-        // Run inference on background thread
-        let embedding = model(inputTensor)
-        
-        // Force evaluation (MLX Optimization)
-        eval(embedding)
-
-        // Convert to array
-        let embeddingArray = embedding.asArray(Float.self)
-        guard !embeddingArray.isEmpty else {
-            throw InferenceError.predictionFailed("Empty embedding output")
-        }
-
-        // Find closest labels
-        let matches = findClosestLabels(embedding: embeddingArray, topK: topK)
-
-        guard let best = matches.first else {
-            throw InferenceError.predictionFailed("No matches found")
-        }
-
-        let prediction = Prediction(
-            label: best.0,
-            confidence: best.1,
-            embedding: embeddingArray,
-            topK: matches
-        )
-
-        await MainActor.run { lastPrediction = prediction }
-        return prediction
+        let claim = UUID()
+        guard DeviceComputeLease.shared.acquire(claim) else { throw DeviceComputeError.busy }
+        defer { DeviceComputeLease.shared.release(claim) }
+        guard isModelLoaded else { throw InferenceError.modelNotLoaded }
+        guard !frames.isEmpty else { throw InferenceError.invalidInput("No frames provided") }
+        let preprocessingStarted = Date()
+        let values = PoseSequencePreprocessor.process(frames, augment: false, temporalAugment: false)
+        guard values.allSatisfy(\.isFinite) else { throw InferenceError.invalidInput("Non-finite pose values") }
+        let input = MLXArray(values, [1, 60, 180])
+        lastPreprocessingSeconds = Date().timeIntervalSince(preprocessingStarted)
+        lastInputSHA256 = values.withUnsafeBytes { TrainingComparisonProvenance.digest(Data($0)) }
+        return try infer(inputs: input, topK: topK)[0]
     }
 
-    /// Predict from raw input tensor (for batch processing)
     public func predictBatch(inputs: MLXArray) async throws -> [Prediction] {
-        guard let model = model else {
-            throw InferenceError.modelNotLoaded
+        let claim = UUID()
+        guard DeviceComputeLease.shared.acquire(claim) else { throw DeviceComputeError.busy }
+        defer { DeviceComputeLease.shared.release(claim) }
+        return try infer(inputs: inputs, topK: 5)
+    }
+
+    private func infer(inputs: MLXArray, topK: Int) throws -> [Prediction] {
+        guard isModelLoaded, let wrapper else { throw InferenceError.modelNotLoaded }
+        guard !vocabulary.isEmpty else { throw InferenceError.vocabularyEmpty }
+        guard inputs.ndim == 3, inputs.dim(0) > 0, inputs.dim(1) == 60, inputs.dim(2) == 180 else {
+            throw InferenceError.invalidInput("Expected [batch, 60, 180] pose values.")
         }
-
-        guard !labelEmbeddings.isEmpty else {
-            throw InferenceError.vocabularyEmpty
+        isProcessing = true
+        defer { isProcessing = false }
+        wrapper.train(false)
+        let forwardStarted = Date()
+        let output = wrapper(inputs)
+        eval(output)
+        lastForwardSeconds = Date().timeIntervalSince(forwardStarted)
+        let width = isClassifier ? vocabulary.count : 384
+        guard output.shape == [inputs.dim(0), width] else {
+            throw InferenceError.predictionFailed("Output shape differs from the recorded model.")
         }
-
-        await MainActor.run { isProcessing = true }
-        defer { Task { await MainActor.run { isProcessing = false } } }
-
-        // Run batch inference
-        let embeddings = model(inputs)
-        
-        // Force evaluation (MLX Optimization)
-        eval(embeddings)
-
-        // Process each sample
+        let values = output.asArray(Float.self)
+        guard values.allSatisfy(\.isFinite) else { throw InferenceError.predictionFailed("Non-finite model output") }
+        let classScores = isClassifier ? softmax(output, axis: -1).asArray(Float.self) : []
         var predictions: [Prediction] = []
-        let batchSize = embeddings.dim(0)
-
-        for i in 0..<batchSize {
-            let embedding = embeddings[i, 0...]
-            let embeddingArray = embedding.asArray(Float.self)
-            let matches = findClosestLabels(embedding: embeddingArray, topK: 5)
-
-            if let best = matches.first {
-                predictions.append(Prediction(
-                    label: best.0,
-                    confidence: best.1,
-                    embedding: embeddingArray,
-                    topK: matches
-                ))
-            }
+        for row in 0..<inputs.dim(0) {
+            let vector = Array(values[(row * width)..<((row + 1) * width)])
+            let matches: [(String, Float)]
+            if isClassifier {
+                let offset = row * width
+                let ranked = vocabulary.indices.sorted {
+                    classScores[offset + $0] == classScores[offset + $1] ? $0 < $1 : classScores[offset + $0] > classScores[offset + $1]
+                }
+                matches = ranked.prefix(max(1, topK)).map { (vocabulary[$0], classScores[offset + $0] * 100) }
+            } else { matches = findClosestLabels(embedding: vector, topK: max(1, topK)) }
+            guard let best = matches.first else { throw InferenceError.predictionFailed("No matches found") }
+            predictions.append(Prediction(label: best.0, confidence: best.1,
+                embedding: isClassifier ? [] : vector, topK: matches))
         }
-
+        lastPrediction = predictions.last
         return predictions
     }
 
     // MARK: - Private Helpers
 
-    private func processFrames(_ frames: [FrameFeatures]) throws -> MLXArray {
-        let maxFrames = 60
-        let featureDim = 180
-
-        var flatData: [Float] = []
-        flatData.reserveCapacity(maxFrames * featureDim)
-
-        let frameCount = min(frames.count, maxFrames)
-
-        // Find center point for normalization
-        var offsetX: Float = 0
-        var offsetY: Float = 0
-        if let firstFrame = frames.first,
-           let neck = firstFrame.body.first(where: { $0.id == "neck" }) ?? firstFrame.body.first(where: { $0.id == "nose" }) {
-            offsetX = neck.x
-            offsetY = neck.y
-        }
-
-        for i in 0..<frameCount {
-            let frame = frames[i]
-            flatData.append(contentsOf: serializeFrame(frame, offsetX: offsetX, offsetY: offsetY))
-        }
-
-        // Zero padding
-        if frameCount < maxFrames {
-            let paddingCount = (maxFrames - frameCount) * featureDim
-            flatData.append(contentsOf: Array(repeating: 0.0, count: paddingCount))
-        }
-
-        return MLXArray(flatData, [1, maxFrames, featureDim])
-    }
-
-    private func serializeFrame(_ frame: FrameFeatures, offsetX: Float, offsetY: Float) -> [Float] {
-        var params: [Float] = []
-        params.reserveCapacity(180)
-
-        func appendPoints(_ points: [UnifiedKeypoint]?, expected: Int) {
-            if let pts = points {
-                for p in pts {
-                    params.append(p.x - offsetX)
-                    params.append(p.y - offsetY)
-                    params.append(p.confidence)
-                }
-                if pts.count < expected {
-                    let missing = expected - pts.count
-                    params.append(contentsOf: Array(repeating: 0.0, count: missing * 3))
-                }
-            } else {
-                params.append(contentsOf: Array(repeating: 0.0, count: expected * 3))
-            }
-        }
-
-        appendPoints(frame.body, expected: 18)
-        appendPoints(frame.leftHand, expected: 21)
-        appendPoints(frame.rightHand, expected: 21)
-
-        return params
-    }
+    /// Standard embedding dimension (must match Label.embeddingDimension and model outputDim)
+    private static let embeddingDimension = 384
 
     private func generateTextEmbedding(for text: String) -> [Float]? {
         guard let embedding = NLEmbedding.wordEmbedding(for: .english) else {
             return nil
         }
 
+        let targetDim = Self.embeddingDimension
+
         // Try to get embedding for the text
         if let vector = embedding.vector(for: text.lowercased()) {
-            // Pad or truncate to 384 dimensions to match model output
-            var result = vector.map { Float($0) }
-            if result.count < 384 {
-                result.append(contentsOf: Array(repeating: 0.0, count: 384 - result.count))
-            } else if result.count > 384 {
-                result = Array(result.prefix(384))
-            }
-
-            // Normalize
-            let norm = sqrt(result.reduce(0) { $0 + $1 * $1 })
-            if norm > 0 {
-                result = result.map { $0 / norm }
-            }
-
-            return result
+            return normalizeEmbedding(vector.map { Float($0) }, toDimension: targetDim)
         }
 
-        // Fallback: try splitting compound words
+        // Fallback: average of individual words for phrases
         let words = text.lowercased().split(separator: " ")
-        var combined: [Float] = Array(repeating: 0, count: 384)
+        var combined: [Double] = []
         var count = 0
 
         for word in words {
             if let vector = embedding.vector(for: String(word)) {
-                for (i, v) in vector.prefix(384).enumerated() {
-                    combined[i] += Float(v)
+                if combined.isEmpty {
+                    combined = vector
+                } else {
+                    for (i, v) in vector.enumerated() where i < combined.count {
+                        combined[i] += v
+                    }
                 }
                 count += 1
             }
         }
 
         if count > 0 {
-            combined = combined.map { $0 / Float(count) }
-            let norm = sqrt(combined.reduce(0) { $0 + $1 * $1 })
-            if norm > 0 {
-                combined = combined.map { $0 / norm }
-            }
-            return combined
+            let averaged = combined.map { Float($0 / Double(count)) }
+            return normalizeEmbedding(averaged, toDimension: targetDim)
         }
 
         return nil
+    }
+
+    /// Normalizes an embedding to a target dimension and L2-normalizes it
+    private func normalizeEmbedding(_ embedding: [Float], toDimension targetDim: Int) -> [Float] {
+        var result: [Float]
+
+        if embedding.count < targetDim {
+            // Pad with zeros
+            result = embedding + Array(repeating: 0.0, count: targetDim - embedding.count)
+        } else if embedding.count > targetDim {
+            // Truncate
+            result = Array(embedding.prefix(targetDim))
+        } else {
+            result = embedding
+        }
+
+        // L2 normalize
+        let norm = sqrt(result.reduce(0) { $0 + $1 * $1 })
+        if norm > 0 {
+            result = result.map { $0 / norm }
+        }
+
+        return result
     }
 
     private func findClosestLabels(embedding: [Float], topK: Int) -> [(String, Float)] {
@@ -343,7 +337,7 @@ public class InferenceEngine: ObservableObject {
         }
 
         // Sort by similarity descending
-        similarities.sort { $0.1 > $1.1 }
+        similarities.sort { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 > $1.1 }
 
         // Convert to confidence percentage (0-100)
         return similarities.prefix(topK).map { ($0.0, max(0, $0.1) * 100) }
@@ -420,9 +414,13 @@ extension InferenceEngine {
 
     /// Get information about the loaded model
     public var modelInfo: String {
-        guard let config = config else {
-            return "No model loaded"
+        if let visual = specification?.visualSNNConfig {
+            return "Visual SNN v\(visual.version) · \(visual.arm.rawValue) · spatial heatmaps + \(visual.version == 1 ? "T4/T5" : "central readout") + static pose · 384 embedding values · \(vocabulary.count) words"
         }
+        if let recurrent = specification?.bilstmConfig {
+            return "BiLSTM v2 · \(recurrent.numLayers) layer(s) · \(recurrent.hiddenDim) units/direction · \(recurrent.outputMode.rawValue) · \(vocabulary.count) words"
+        }
+        guard let config else { return "No model loaded" }
 
         return """
         Model Configuration:

@@ -3,20 +3,23 @@ import SwiftData
 
 /// Content column that displays different views based on the selected navigation section.
 struct ContentColumnView: View {
-    let selectedSection: NavigationSection?
-    @Binding var selectedDataset: Dataset?
+    @Bindable var navigation: NavigationState
+    var onShowWorkspace: () -> Void = {}
 
     var body: some View {
         Group {
-            switch selectedSection {
+            switch navigation.selectedSection {
             case .datasets:
-                DatasetListView(selectedDataset: $selectedDataset)
+                DatasetListView(selectedDataset: $navigation.selectedDataset, onShowWorkspace: onShowWorkspace)
             case .downloads:
                 DownloadListView()
             case .pipeline:
-                DataPipelineView()
+                PipelineSelectionView(navigation: navigation, onShowWorkspace: onShowWorkspace)
             case .training:
-                TrainingContentView()
+                TrainingContentView(selectedDataset: $navigation.trainingDataset, onShowWorkspace: onShowWorkspace)
+                    .onChange(of: navigation.trainingDataset?.id) { _, id in
+                        if id != nil { onShowWorkspace() }
+                    }
             case .settings:
                 SettingsPlaceholderView()
             case nil:
@@ -27,7 +30,10 @@ struct ContentColumnView: View {
                 )
             }
         }
-        .id(selectedSection)
+        .background(Palette.chrome)
+        .onChange(of: navigation.selectedDataset?.id) { _, id in
+            if navigation.selectedSection == .datasets, id != nil { onShowWorkspace() }
+        }
     }
 }
 
@@ -51,11 +57,21 @@ struct TrainingPlaceholderView: View {
 /// Settings view with developer tools
 struct SettingsPlaceholderView: View {
     @State private var showDatabaseInspector = false
+    @State private var showLocalFiles = false
     var body: some View {
         List {
+            Section("On this iPad") {
+                Button { showLocalFiles = true } label: {
+                    SwiftUI.Label("Local files", systemImage: "folder")
+                        .font(Typo.body)
+                        .foregroundStyle(Palette.accent)
+                        .frame(minHeight: Metrics.touchTarget)
+                }
+            }
             Section("Developer Tools") {
                 Button(action: { showDatabaseInspector = true }) {
                     SwiftUI.Label("Database Inspector", systemImage: "cylinder.split.1x2")
+                        .font(Typo.body).frame(minHeight: Metrics.touchTarget)
                 }
             }
             
@@ -64,11 +80,13 @@ struct SettingsPlaceholderView: View {
                     Text("Version")
                     Spacer()
                     Text("1.0.0")
-                        .foregroundStyle(.secondary)
+                        .font(Typo.monoCaption).foregroundStyle(Palette.textTertiary)
                 }
             }
         }
+        .browserListChrome()
         .navigationTitle("Settings")
+        .fullScreenCover(isPresented: $showLocalFiles) { LocalFileBrowserView() }
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -91,10 +109,7 @@ struct SettingsPlaceholderView: View {
 
 #Preview("Content - Datasets") {
     NavigationStack {
-        ContentColumnView(
-            selectedSection: .datasets,
-            selectedDataset: .constant(nil)
-        )
+        ContentColumnView(navigation: NavigationState(section: .datasets))
     }
     .modelContainer(PersistenceController.preview.container)
     .environment(DownloadManager())
@@ -102,10 +117,7 @@ struct SettingsPlaceholderView: View {
 
 #Preview("Content - Downloads Empty") {
     NavigationStack {
-        ContentColumnView(
-            selectedSection: .downloads,
-            selectedDataset: .constant(nil)
-        )
+        ContentColumnView(navigation: NavigationState(section: .downloads))
     }
     .modelContainer(PersistenceController.preview.container)
     .environment(DownloadManager())
@@ -113,10 +125,7 @@ struct SettingsPlaceholderView: View {
 
 #Preview("Content - Training") {
     NavigationStack {
-        ContentColumnView(
-            selectedSection: .training,
-            selectedDataset: .constant(nil)
-        )
+        ContentColumnView(navigation: NavigationState(section: .training))
     }
     .modelContainer(PersistenceController.preview.container)
     .environment(DownloadManager())
@@ -124,10 +133,7 @@ struct SettingsPlaceholderView: View {
 
 #Preview("Content - Settings") {
     NavigationStack {
-        ContentColumnView(
-            selectedSection: .settings,
-            selectedDataset: .constant(nil)
-        )
+        ContentColumnView(navigation: NavigationState(section: .settings))
     }
     .modelContainer(PersistenceController.preview.container)
     .environment(DownloadManager())

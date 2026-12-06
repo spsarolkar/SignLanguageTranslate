@@ -1,0 +1,35 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Indian Sign Language · model comparison</title>
+<style>
+:root{font:16px/1.45 system-ui,sans-serif;color:#162f31;background:#f6f6ef}*{box-sizing:border-box}main{width:min(1060px,100%);margin:0 auto;padding:clamp(1rem,4vw,3rem)}h1,h2,p{margin:0 0 .5rem}h1,h2{font-family:Georgia,serif;font-weight:500;line-height:1.1}h1{font-size:clamp(2.2rem,5vw,3.5rem)}h2{font-size:clamp(1.5rem,3vw,2rem)}.intro{margin-bottom:1.7rem;color:#4e625c}
+.viewer{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:1.3rem;align-items:start}video{width:100%;aspect-ratio:4/3;display:block;background:#1d2c2d;object-fit:contain;border-radius:.65rem}
+label,.hint{color:#4a6059;font-size:.89rem}.selection{display:flex;gap:1rem;align-items:center;flex-wrap:wrap;margin-bottom:1rem}select,button{font:inherit;color:inherit;background:#fff;border:1px solid #a1aaa1;border-radius:.4rem;padding:.35rem .8rem;min-height:2.55rem}button{cursor:pointer}.reference{margin:0;color:#465e56}.reference strong{color:#162f31}
+.trace{background:#e1ece5;border:1px solid #bdd2c6;padding:1rem 1.15rem;border-radius:.65rem;min-height:100%}.trace dl{margin:.8rem 0}.trace dt{font-size:.85rem;color:#405b51}.trace dd{margin:.1rem 0 .6rem;font-size:1.35rem;font-weight:650}.trace button{background:#19463b;color:white;border-color:#19463b}.hint{margin-top:.65rem}section{margin:1.65rem 0}
+.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.7rem;margin-top:.9rem}.card{background:white;border:1px solid #c9d0c5;padding:1rem;border-radius:.55rem}.card,.card>*,.viewer>*,.trace dl>*{min-width:0;overflow-wrap:anywhere}.card h3{font-size:1rem;margin:0;color:#425850}.prediction{font:500 1.65rem/1.2 Georgia,serif;margin:.4rem 0}.card details{margin-top:.5rem;font-size:.86rem}.card ol{padding-left:1.2rem}.wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;text-align:left;font-size:.94rem;margin:.65rem 0}th,td{padding:.55rem;border-bottom:1px solid #bbc7ba}th{font-weight:600}.small{font-size:.88rem;color:#465e56}.versions{overflow-wrap:anywhere}button:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #aa620c;outline-offset:2px}
+@media(max-width:650px){.viewer{grid-template-columns:1fr}.cards{grid-template-columns:1fr}.card{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:start;column-gap:.4rem}.card .prediction{margin:0}.card details{grid-column:1 / -1}.trace{min-height:0}.trace dl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:.1rem .45rem}.trace dt{grid-row:1}.trace dd{grid-row:2}table{font-size:.82rem}td,th{padding:.4rem .2rem}}
+</style><main><h1>Indian Sign Language recognition</h1><p class="intro">Compare three models on the same held-out signs and replay how the streaming model decides.</p>
+<div class="selection"><label for="choice">Saved clip</label><select id="choice"></select><p class="reference">Reference sign <strong id="ref"></strong></p></div>
+<div class="viewer"><video id="clip" aria-label="Selected sign video" controls playsinline preload="metadata"></video>
+<div class="trace"><h2>As the sign unfolds</h2><dl><dt>Latest guess</dt><dd id="live-prediction">Waiting</dd><dt>First commitment</dt><dd id="commit">Waiting</dd></dl>
+<button id="replay" type="button">Replay from start</button><p class="hint">Saved predictions update every 250 milliseconds. Three consecutive matching guesses commit the first label.</p></div></div>
+<section><h2>Final predictions</h2><div id="cards" class="cards"></div></section>
+<section><h2>All 387 test clips</h2><div class="wrap"><table><thead><tr><th>Model</th><th>Top-1</th><th>Top-5</th><th>Macro-F1</th></tr></thead><tbody id="stats"></tbody></table></div>
+<p class="small">These isolated-sign results use a corrected clip-level split. Each of the 262 signs has one or two test clips. Streaming timing uses saved keypoints and replayed video.</p></section>
+<details class="versions"><summary>Private model revisions</summary><ul id="versions"></ul></details></main>
+<script id="evidence" type="application/json">__EVIDENCE__</script><script>
+const evidence=JSON.parse(document.querySelector('#evidence').textContent), el=id=>document.getElementById(id), video=el('clip');
+const make=(tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n};
+const format=p=>(100*p).toFixed(2)+'%';let current;
+for(const [i,c] of evidence.clips.entries()){const opt=make('option','Clip '+(i+1));opt.value=String(i);el('choice').append(opt)}
+for(const m of evidence.models){const row=make('tr');for(const s of [m.name,format(m.top1),format(m.top5),m.macro_f1.toFixed(3)])row.append(make('td',s));el('stats').append(row);el('versions').append(make('li',m.name+' · '+m.repo_id+' @ '+m.revision))}
+function tick(){if(!current)return;const t=video.currentTime,trace=current.trace;let guess=null;for(const ev of trace.events){if(ev.time_s>t+0.001)break;guess=ev}
+el('live-prediction').textContent=guess?guess.label+' · '+Math.round(guess.probability*100)+'%':'Waiting';
+const c=trace.commit;el('commit').textContent=c&&c.time_s<=t+0.001?c.label+' · '+c.time_s.toFixed(2)+' s':video.ended?'No commitment':'Waiting';
+}
+function display(){current=evidence.clips[Number(el('choice').value)];el('ref').textContent=current.label;video.pause();video.src=current.video;video.load();el('cards').replaceChildren();
+for(const m of evidence.models){const top=current.scores[m.family], card=make('article');card.className='card';card.dataset.family=m.family;card.append(make('h3',m.name));const p=make('p',top[0].label);p.className='prediction';card.append(p);
+const d=make('details'),sum=make('summary','Top five signs'),ol=make('ol');for(const point of top)ol.append(make('li',point.label+' · '+format(point.probability)));d.append(sum,ol);card.append(d);el('cards').append(card)}tick()}
+el('choice').addEventListener('change',display);el('replay').addEventListener('click',()=>{video.currentTime=0;video.play().catch(()=>{});tick()});
+for(const ev of ['loadedmetadata','timeupdate','seeking','seeked','ended'])video.addEventListener(ev,tick);display();
+</script></html>

@@ -1,0 +1,17 @@
+# Periodic motion learning V3 — host stage
+
+Implements the approved [design](../../docs/superpowers/specs/2026-11-01-periodic-motion-learning-v3-design.md) and [sequential plan](../../docs/superpowers/plans/2026-11-01-periodic-motion-learning-v3.md). This tool never builds, installs or starts the iPad app.
+
+`/usr/bin/python3 -B run.py --self-test` compiles in Swift5 `-O` and runs synthetic feature/head, checkpoint, resource, protocol and gate fixtures. It does not run the periodic neural experiment. Python tests: `/usr/bin/python3 -B -m unittest discover -s tools/periodic_motion_learning -p 'test_*.py'` from the repository root.
+
+The fixed scientific invocation is `run.py --output /tmp/<fresh-directory>/report.json --review <review-receipt.json>`. The review receipt contains schema1, reviewer identity, checksPassed=true and the exact `sourceSHA256` map from `source_hashes()`. Complete source review/checks and commit the frozen source first. The retained `/tmp/slt-periodic-motion-v3-pilot.lock` prevents another invocation; do not remove it to rerun a failed study.
+
+One sequential CPU process runs seeds181/199/227 × fly0.9/shuffled0.9/direct. It uses the unchanged production circuit/activity kernel and exact extracted MotionReadout source prefix. The protected graph and frozen audited raster sources are compiled unchanged. Tests verify byte/order/permutation/original-head parity with independent fixtures. No MLX/GPU or biological-efficiency claim follows.
+
+The total budget is600s, compile<=120s, study soft<=465s/hard<=470s (both capped by remaining budget), finalization reserve10s, sampled study RSS<=512MiB. There is no automatic retry or host recovery. On failure, partial epoch states/results remain under the fresh `.artifacts` directory. All completed epochs save full weights/history/progress/identities atomically without replacing files. A hard interruption can leave only these partial files, without a final study report.
+
+The parent verifies84 artifacts (3 input manifests,72 epoch states,9 results), source/binary/review hashes, counts and fixed result order. A separate Python verifier independently reconstructs seeds/orders/permutations/original heads, checks every persisted checkpoint, binds scores/control identities and recomputes the scientific gate matrix. It never executes the neural model. Post-run verification: `/usr/bin/python3 -B tools/periodic_motion_learning/verify.py --receipt /tmp/<directory>/report.json`.
+
+Only the timely closing receipt has overall `accepted`: this means complete, valid execution and export. `deviceAdmitted` is a separate decision requiring every fly seed to pass ID and all four perturbation panels. Numerical gate failure completes all nine comparisons and must stop before any app integration/deployment/probe/cohort. Runtime/protocol/resource failure stops immediately and retains partial evidence. There is no parameter tuning, extra trial, graph expansion or sign-recognition claim.
+
+Review scope includes all new host files, unchanged dependencies, source extraction, process-group cleanup, signals, limits, no-overwrite publication, closing receipts and the independent gate verifier. The old audit report/source and previous iPad jobs/datasets/checkpoints remain protected. Historical `/tmp` audit artifacts were unavailable on resumption; their retained hashes in the experiment record are historical evidence, not newly verified bytes.

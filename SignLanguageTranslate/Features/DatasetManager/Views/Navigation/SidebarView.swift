@@ -5,77 +5,80 @@ struct SidebarView: View {
     @Binding var selectedSection: NavigationSection?
     let activeDownloadCount: Int
 
+    @State private var preflight = SystemPreflight()
+
     var body: some View {
-        List(selection: $selectedSection) {
-            Section {
-                ForEach(NavigationSection.allCases) { section in
-                    sectionRow(for: section)
-                        .tag(section)
+        ScrollView {
+            VStack(alignment: .leading, spacing: Spacing.section) {
+                VStack(alignment: .leading, spacing: Spacing.xs) {
+                    Text("Sign Language").font(Typo.headline).foregroundStyle(Palette.textPrimary)
+                    Text("TRAINING STUDIO").font(Typo.eyebrow)
+                        .tracking(Tracking.eyebrow).foregroundStyle(Palette.textTertiary)
                 }
-            } header: {
-                Text("Navigation")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .padding(.vertical, Spacing.md)
+                VStack(alignment: .leading, spacing: Spacing.xs) {
+                    SectionHeader(eyebrow: "Workspace")
+                    ForEach(NavigationSection.allCases) { section in
+                        Button { selectedSection = section } label: {
+                            HStack(spacing: Spacing.sm) {
+                                Image(systemName: section.icon)
+                                    .frame(width: Metrics.navigationIconWidth)
+                                Text(section.rawValue).font(Typo.control)
+                                Spacer(minLength: 0)
+                                if section == .downloads && activeDownloadCount > 0 { downloadBadge }
+                            }
+                            .foregroundStyle(selectedSection == section ? Palette.accent : Palette.textSecondary)
+                            .browserSelectionSurface(selected: selectedSection == section)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(accessibilityLabelText(for: section))
+                    }
+                }
             }
+            .padding(Spacing.md)
         }
-        .listStyle(.sidebar)
-        .navigationTitle("Sign Language")
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.large)
-        #endif
+        .background(Palette.chrome)
+        .safeAreaInset(edge: .bottom) { storageFooter }
+        .task { preflight.refreshStorage() }
+        .onChange(of: activeDownloadCount) { preflight.refreshStorage() }
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
-    // MARK: - Section Row
+    // MARK: - Storage Footer
 
+    /// Free space on the app's volume, read from the system. Amber below the
+    /// space an INCLUDE download needs (zips plus extracted videos).
     @ViewBuilder
-    private func sectionRow(for section: NavigationSection) -> some View {
-        SwiftUI.Label {
-            HStack {
-                Text(section.rawValue)
-
-                Spacer()
-
-                if section == .downloads && activeDownloadCount > 0 {
-                    downloadBadge
-                }
+    private var storageFooter: some View {
+        if let free = preflight.freeBytes, let total = preflight.totalCapacityBytes, total > 0 {
+            VStack(alignment: .leading, spacing: Spacing.sm) {
+                Text("STORAGE").font(Typo.eyebrow).tracking(Tracking.eyebrow)
+                    .foregroundStyle(Palette.textTertiary)
+                Text("\(FileManager.formattedSize(free)) free")
+                    .font(Typo.monoCaption).foregroundStyle(Palette.textSecondary)
+                ProgressBar(value: 1 - Double(free) / Double(total),
+                            height: Metrics.progressBarHeightFine,
+                            tint: free < INCLUDEManifest.requiredFreeSpace ? Palette.warning : Palette.textQuaternary)
+                Text("of \(FileManager.formattedSize(total))")
+                    .font(Typo.monoCaption).foregroundStyle(Palette.textTertiary)
             }
-        } icon: {
-            Image(systemName: section.icon)
-                .foregroundStyle(iconColor(for: section))
+            .accessibilityElement(children: .combine)
+            .padding(.horizontal, Spacing.xl)
+            .padding(.bottom, Spacing.xl)
         }
-        .accessibilityLabel(accessibilityLabelText(for: section))
     }
 
     // MARK: - Download Badge
 
     private var downloadBadge: some View {
-        Text("\(activeDownloadCount)")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(
-                Capsule()
-                    .fill(.blue)
-            )
+        Text(activeDownloadCount.formatted())
+            .font(Typo.monoCaption)
+            .foregroundStyle(StateTint.active.color)
+            .padding(.horizontal, Spacing.xs)
+            .padding(.vertical, Spacing.xxs)
+            .background(StateTint.active.fill, in: Capsule())
             .accessibilityLabel("\(activeDownloadCount) active downloads")
-    }
-
-    // MARK: - Helpers
-
-    private func iconColor(for section: NavigationSection) -> Color {
-        switch section {
-        case .datasets:
-            return .blue
-        case .downloads:
-            return activeDownloadCount > 0 ? .blue : .secondary
-        case .pipeline:
-            return .green
-        case .training:
-            return .purple
-        case .settings:
-            return .gray
-        }
     }
 
     private func accessibilityLabelText(for section: NavigationSection) -> String {

@@ -7,39 +7,87 @@ import UIKit
 #endif
 /// Detail column that displays content based on the current selection.
 struct DetailColumnView: View {
-    let selectedSection: NavigationSection?
-    let selectedDataset: Dataset?
+    @Bindable var navigation: NavigationState
+    var onBrowse: () -> Void = {}
+
+    @Query(sort: \Dataset.name) private var allDatasets: [Dataset]
 
     var body: some View {
         Group {
-            switch selectedSection {
+            switch navigation.selectedSection {
             case .datasets:
                 datasetDetail
             case .downloads:
-                DownloadDetailView()
+                NavigationStack {
+                    DownloadDetailView()
+                        .modifier(WorkspaceBrowseToolbar(action: onBrowse))
+                        .navigationTitle("Downloads")
+                        .navigationBarTitleDisplayMode(.inline)
+                }
             case .pipeline:
-                EmptyDetailView()
+                NavigationStack {
+                    DataPipelineView(navigation: navigation)
+                        .modifier(WorkspaceBrowseToolbar(action: onBrowse))
+                }
             case .training:
-                TrainingDetailPlaceholder()
+                NavigationStack {
+                    Group {
+                        if let dataset = navigation.trainingDataset {
+                            TrainingDashboardView(targetDataset: dataset)
+                                .id(dataset.id)
+                        } else {
+                            ScrollView {
+                                VStack(spacing: Spacing.lg) {
+                                    ExperimentQueueView()
+                                    EmptyDetailView(
+                                        title: "Select a Training Dataset",
+                                        systemImage: "brain.head.profile",
+                                        description: "Choose a dataset from the list to configure sign training. The motion benchmark uses synthetic inputs."
+                                    )
+                                }.padding(Spacing.lg)
+                            }
+                            .navigationTitle("Training")
+                            .navigationBarTitleDisplayMode(.inline)
+                        }
+                    }
+                    .modifier(WorkspaceBrowseToolbar(action: onBrowse))
+                }
             case .settings:
-                SettingsDetailPlaceholder()
+                NavigationStack {
+                    SettingsDetailPlaceholder()
+                        .modifier(WorkspaceBrowseToolbar(action: onBrowse))
+                        .navigationTitle("Settings")
+                        .navigationBarTitleDisplayMode(.inline)
+                }
             case nil:
-                EmptyDetailView()
+                NavigationStack { EmptyDetailView().modifier(WorkspaceBrowseToolbar(action: onBrowse)) }
             }
         }
-        .id(selectedSection)
+        .background(Palette.ground)
     }
 
     @ViewBuilder
     private var datasetDetail: some View {
-        if let dataset = selectedDataset {
-            DatasetDetailView(dataset: dataset)
+        if ModelQueries.isFirstRun(allDatasets) {
+            NavigationStack {
+                FirstRunView(
+                    dataset: allDatasets.first { $0.datasetType == .include },
+                    onStarted: { navigation.selectedDataset = $0 }
+                )
+                .modifier(WorkspaceBrowseToolbar(action: onBrowse))
+            }
+        } else if let dataset = navigation.selectedDataset {
+            DatasetDetailView(dataset: dataset, onBrowse: onBrowse)
+                .id(dataset.id)
         } else {
-            EmptyDetailView(
-                title: "Select a Dataset",
-                systemImage: "folder.fill",
-                description: "Choose a dataset from the list to view its contents and manage downloads."
-            )
+            NavigationStack {
+                EmptyDetailView(
+                    title: "Select a Dataset",
+                    systemImage: "folder.fill",
+                    description: "Choose a dataset from the list to view its contents and manage downloads."
+                )
+                .modifier(WorkspaceBrowseToolbar(action: onBrowse))
+            }
         }
     }
 }
@@ -50,8 +98,10 @@ struct DetailColumnView: View {
 /// Uses section components for a modular, organized layout.
 struct DatasetDetailView: View {
     @Bindable var dataset: Dataset
+    var onBrowse: () -> Void = {}
     @Environment(\.modelContext) private var modelContext
     @Environment(DownloadManager.self) private var downloadManager
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var showDeleteConfirmation = false
     @State private var showFilesApp = false
@@ -73,48 +123,31 @@ struct DatasetDetailView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    // Header with icon, name, status
+                VStack(alignment: .leading, spacing: Spacing.section) {
                     DatasetHeaderSection(dataset: dataset)
 
-                    // Statistics cards
-                    DatasetStatsSection(
-                        dataset: dataset,
-                        speed: currentSpeed,
-                        timeRemaining: timeRemaining
-                    )
-
-                    // Actions (Download, Browse, Delete)
                     DatasetActionsSection(
                         dataset: dataset,
-                        currentSpeed: currentSpeed,
+                        summary: transferSummary,
                         timeRemaining: timeRemaining,
                         isIngesting: isIngesting,
                         ingestionProgress: ingestionProgress,
                         onStartDownload: startDownload,
                         onPauseDownload: pauseDownload,
                         onResumeDownload: resumeDownload,
-                        onCancelDownload: cancelDownload,
                         onBrowseSamples: browseSamples,
-                        onIngestVideos: ingestVideos,
-                        onViewInFiles: viewInFiles,
-                        onDeleteDataset: { showDeleteConfirmation = true }
+                        onIngestVideos: ingestVideos
                     )
 
-                    // Categories list (if downloaded)
-                    if dataset.isReady {
-                        DatasetCategoriesSection(
-                            dataset: dataset,
-                            onCategorySelected: browseCategory
-                        )
-                    }
+                    activeTransfers
+                    categories
                 }
-                .padding()
+                .padding(contentInsets)
             }
-            .background(Color(.systemGroupedBackground))
-            .navigationTitle(dataset.name)
+            .background(Palette.ground)
+            .modifier(WorkspaceBrowseToolbar(action: onBrowse))
             #if os(iOS)
-            .navigationBarTitleDisplayMode(.large)
+            .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
                 toolbarContent
@@ -158,37 +191,87 @@ struct DatasetDetailView: View {
         .onAppear {
             syncProgress()
         }
-        .onChange(of: downloadManager.tasks) {
-            syncProgress()
-        }
+        // One sync per second, whatever the status, so a retry from a failed
+        // or paused state is still picked up. Syncing on every task change
+        // wrote to SwiftData many times a second during downloads.
         .onReceive(Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()) { _ in
-            if dataset.downloadStatus.isActive {
-                syncProgress()
-            }
+            syncProgress()
         }
         .overlay {
             if downloadManager.isImporting {
-                Color.black.opacity(0.4)
+                Palette.ground.opacity(Opacity.scrim)
                     .ignoresSafeArea()
                     .overlay {
-                        VStack(spacing: 16) {
+                        VStack(spacing: Spacing.lg) {
                             ProgressView()
                                 .controlSize(.large)
-                                .tint(.white)
+                                .tint(Palette.accent)
 
                             Text(downloadManager.importStatus)
-                                .font(.headline)
-                                .foregroundStyle(.white)
+                                .font(Typo.headline)
+                                .foregroundStyle(Palette.textPrimary)
                                 .multilineTextAlignment(.center)
                         }
-                        .padding(32)
-                        .background(.ultraThinMaterial)
-                        .cornerRadius(16)
+                        .padding(Spacing.section)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: Radius.panel, style: .continuous))
                     }
             }
         }
     }
     
+    /// Pane insets; the top is tighter than the sides in regular width.
+    private var contentInsets: EdgeInsets {
+        if horizontalSizeClass == .compact {
+            return EdgeInsets(top: Spacing.xl, leading: Spacing.xl, bottom: Spacing.xl, trailing: Spacing.xl)
+        }
+        return EdgeInsets(top: Spacing.paneTop, leading: Spacing.pane, bottom: Spacing.pane, trailing: Spacing.pane)
+    }
+
+    // MARK: - Sections
+
+    @ViewBuilder
+    private var activeTransfers: some View {
+        let status = dataset.downloadStatus
+        if status == .downloading || status == .paused {
+            let summary = transferSummary
+            let paused = datasetTasks.filter { $0.status == .paused && $0.progress > 0 }
+            DatasetActiveTransfersSection(
+                tasks: summary.activeTasks + (status == .paused ? paused : []),
+                usedSlots: summary.activeCount,
+                slotCount: downloadManager.downloadEngine.maxConcurrentDownloads,
+                isPaused: status == .paused
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var categories: some View {
+        if dataset.datasetType == .include {
+            let progress = DatasetTransferSummary.categories(
+                INCLUDEManifest.categories,
+                tasks: datasetTasks,
+                datasetCompleted: dataset.downloadStatus == .completed
+            )
+            DatasetCategoriesSection(categories: progress, onBrowse: browseAction)
+        }
+    }
+
+    // MARK: - Derived
+
+    /// "Browse ingested →" only once samples are in the database.
+    private var browseAction: (() -> Void)? {
+        guard dataset.totalSamples > 0 else { return nil }
+        return { showSamples = true }
+    }
+
+    private var datasetTasks: [DownloadTask] {
+        downloadManager.tasks.filter { $0.datasetName == dataset.name }
+    }
+
+    private var transferSummary: DatasetTransferSummary {
+        DatasetTransferSummary(tasks: datasetTasks)
+    }
+
     // MARK: - Synchronization
     
     private func syncProgress() {
@@ -216,16 +299,8 @@ struct DatasetDetailView: View {
         if dataset.downloadedParts != completedParts {
             dataset.downloadedParts = completedParts
         }
-        
-        // Sync status roughly
-        // If any task is downloading -> Downloading
-        // If all completed -> Completed
-        let isDownloading = tasks.contains { $0.status == .downloading }
-        let isPaused = tasks.contains { $0.status == .paused } && !isDownloading
-        let isFailed = tasks.contains { $0.status == .failed } && !isDownloading && !isPaused
-        
-        // Only update status if it differs significantly to avoid fighting with UI controls
-        // But for Progress visualization, bytes/parts are key.
+
+        dataset.syncStatus(with: tasks)
     }
 
     // MARK: - Toolbar
@@ -251,7 +326,17 @@ struct DatasetDetailView: View {
                     }
                 }
 
-                if dataset.downloadStatus == .completed {
+                if dataset.downloadStatus == .downloading {
+                    Divider()
+
+                    Button(role: .destructive) {
+                        cancelDownload()
+                    } label: {
+                        SwiftUI.Label("Cancel Download", systemImage: "xmark.circle")
+                    }
+                }
+
+                if dataset.downloadStatus == .completed || dataset.hasLocalStorage {
                     Divider()
 
                     Button(role: .destructive) {
@@ -262,63 +347,55 @@ struct DatasetDetailView: View {
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
+                    .foregroundStyle(Palette.textSecondary)
             }
+            .accessibilityLabel("Dataset actions")
         }
     }
     
-    // MARK: - Import Handler
-    
-    private func handleImport(_ result: Result<[URL], Error>) {
-        switch result {
-        case .success(let urls):
-            guard let url = urls.first else { return }
-            
-            // Access security scoped resource
-            guard url.startAccessingSecurityScopedResource() else {
-                importError = "Permission denied to access the file."
+    // MARK: - Download and Import
+
+    private var downloadActions: DatasetDownloadActions {
+        DatasetDownloadActions(
+            dataset: dataset,
+            modelContext: modelContext,
+            downloadManager: downloadManager,
+            setIngesting: { isIngesting = $0 },
+            setIngestionProgress: { ingestionProgress = $0 },
+            onImportError: { message in
+                importError = message
                 showImportError = true
-                return
             }
-            
-            Task {
-                defer { url.stopAccessingSecurityScopedResource() }
-                do {
-                    try await downloadManager.importFromLocalZip(url: url)
-                    await MainActor.run {
-                        // Refresh UI if needed, though manager updates should propagate
-                    }
-                } catch {
-                    await MainActor.run {
-                        importError = error.localizedDescription
-                        showImportError = true
-                    }
-                }
-            }
-            
-        case .failure(let error):
-            importError = error.localizedDescription
-            showImportError = true
-        }
+        )
+    }
+
+    private func handleImport(_ result: Result<[URL], Error>) {
+        downloadActions.handleImport(result)
     }
 
     // MARK: - Actions
 
     private func startDownload() {
-        dataset.startDownload()
-        try? modelContext.save()
-        
-        // Load manifest and start downloads via the engine
-        Task {
-            await downloadManager.loadINCLUDEManifest(datasetName: dataset.name)
-            await downloadManager.startDownloads()
-        }
+        downloadActions.startDownload()
     }
 
+    // Setting only the dataset status left the transfers running, and the
+    // next sync tick flipped it back to downloading. Pause and resume the
+    // tasks themselves. The engine has no per-dataset pause, so this pauses
+    // every dataset (recorded in docs/status.md).
     private func pauseDownload() {
+        downloadManager.pauseAll()
         dataset.pauseDownload()
     }
 
+    // `resumeAll()` only lifts the queue pause; paused tasks need an explicit
+    // resume to restart from their resume data.
     private func resumeDownload() {
+        downloadManager.resumeAll()
+        for task in downloadManager.tasks
+        where task.datasetName == dataset.name && task.status == .paused {
+            downloadManager.resumeTask(task.id)
+        }
         dataset.startDownload()
     }
 
@@ -327,6 +404,14 @@ struct DatasetDetailView: View {
         dataset.downloadedBytes = 0
         dataset.downloadedParts = 0
         dataset.statusRawValue = DownloadStatus.notStarted.rawValue
+        
+        // Cancel this dataset's unfinished parts. Completed parts are kept:
+        // cancelTask deletes a completed part's zip from disk.
+        let managerTasks = downloadManager.getTasksForDataset(dataset.name)
+            .filter { $0.status != .completed }
+        for task in managerTasks {
+            downloadManager.cancelTask(task.id)
+        }
     }
 
     private func browseSamples() {
@@ -400,10 +485,6 @@ struct DatasetDetailView: View {
                 print("[DetailColumnView] Ingestion failed: \(error)")
             }
         }
-    }
-
-    private func browseCategory(_ label: Label) {
-        // Navigate to category browser (to be implemented)
     }
 
     private func viewInFiles() {
@@ -538,13 +619,6 @@ struct DownloadDetailView: View {
 }
 
 // MARK: - Placeholder Detail Views
-
-/// Detail view for Training section showing the full dashboard
-struct TrainingDetailPlaceholder: View {
-    var body: some View {
-        TrainingDashboardView()
-    }
-}
 
 /// Settings detail view with debugging and reset options.
 struct SettingsDetailPlaceholder: View {
@@ -752,10 +826,7 @@ struct SettingsDetailPlaceholder: View {
 
 #Preview("Detail - No Dataset Selected") {
     NavigationStack {
-        DetailColumnView(
-            selectedSection: .datasets,
-            selectedDataset: nil
-        )
+        DetailColumnView(navigation: NavigationState(section: .datasets))
     }
     .modelContainer(PersistenceController.preview.container)
     .environment(DownloadManager())
@@ -763,10 +834,7 @@ struct SettingsDetailPlaceholder: View {
 
 #Preview("Detail - Downloads") {
     NavigationStack {
-        DetailColumnView(
-            selectedSection: .downloads,
-            selectedDataset: nil
-        )
+        DetailColumnView(navigation: NavigationState(section: .downloads))
     }
     .modelContainer(PersistenceController.preview.container)
     .environment(DownloadManager())
@@ -774,10 +842,7 @@ struct SettingsDetailPlaceholder: View {
 
 #Preview("Detail - Training") {
     NavigationStack {
-        DetailColumnView(
-            selectedSection: .training,
-            selectedDataset: nil
-        )
+        DetailColumnView(navigation: NavigationState(section: .training))
     }
     .modelContainer(PersistenceController.preview.container)
     .environment(DownloadManager())

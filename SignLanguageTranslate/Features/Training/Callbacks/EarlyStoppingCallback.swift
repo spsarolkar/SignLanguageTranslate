@@ -13,6 +13,38 @@ import Foundation
 /// callbackManager.register(earlyStopping)
 /// ```
 public final class EarlyStoppingCallback: TrainingCallback, @unchecked Sendable {
+    nonisolated struct State: Codable, Equatable, Sendable {
+        let best: Float?
+        let bestEpoch: Int
+        let wait: Int
+        let patience: Int
+        let minDelta: Float
+        let monitor: String
+        let mode: Mode
+        func validate() throws {
+            guard best?.isFinite != false, bestEpoch >= 0, wait >= 0, wait < Int.max,
+                  patience > 0, minDelta.isFinite, minDelta >= 0 else {
+                throw TrainingEvaluationError.invalid("Invalid early-stopping counters or policy.")
+            }
+        }
+    }
+    private var restored = false
+
+    func snapshot() -> State {
+        State(best: bestValue.isFinite ? bestValue : nil, bestEpoch: bestEpoch, wait: waitCount,
+            patience: patience, minDelta: minDelta, monitor: monitor, mode: mode)
+    }
+
+    func restore(_ saved: State) throws {
+        try saved.validate()
+        guard saved.best?.isFinite != false, saved.bestEpoch >= 0, saved.wait >= 0,
+              saved.wait < Int.max, saved.patience == patience, saved.minDelta == minDelta,
+              saved.monitor == monitor, saved.mode == mode else {
+            throw TrainingEvaluationError.invalid("Incompatible early-stopping state.")
+        }
+        bestValue = saved.best ?? (mode == .min ? .infinity : -.infinity)
+        bestEpoch = saved.bestEpoch; waitCount = saved.wait; restored = true
+    }
     
     // MARK: - Configuration
     
@@ -31,7 +63,7 @@ public final class EarlyStoppingCallback: TrainingCallback, @unchecked Sendable 
     /// Whether lower values are better (true for loss, false for accuracy).
     public let mode: Mode
     
-    public enum Mode: String, Sendable {
+    nonisolated public enum Mode: String, Codable, Sendable {
         case min  // Lower is better (loss)
         case max  // Higher is better (accuracy)
     }
@@ -63,6 +95,7 @@ public final class EarlyStoppingCallback: TrainingCallback, @unchecked Sendable 
     // MARK: - TrainingCallback
     
     public func onTrainBegin(run: TrainingRun) async {
+        if restored { restored = false; return }
         // Reset state for new training run
         bestValue = mode == .min ? Float.infinity : -Float.infinity
         bestEpoch = 0

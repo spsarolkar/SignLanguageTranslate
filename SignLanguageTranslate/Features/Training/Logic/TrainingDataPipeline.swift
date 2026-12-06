@@ -25,6 +25,9 @@ actor TrainingDataPipeline {
         
         /// Original Video IDs in this batch (for debugging)
         let videoIds: [UUID]
+        
+        /// Shape: [Batch] type: int32 (Optional, for classification)
+        let labels: MLXArray?
     }
     
     /// Sendable representation of a sample for safe cross-actor passing
@@ -32,13 +35,25 @@ actor TrainingDataPipeline {
         let id: UUID
         let featurePath: URL
         let embedding: [Float]
+        let labelIndex: Int? // Optional class index for classification
         let split: String? // "train", "validation", or "test"
     }
     
+    /// Stable batch membership for paired visual/control runs, independent of
+    /// SwiftData fetch order. Existing callers retain their historical shuffle.
+    nonisolated static func seededOrder(_ samples: [SampleInfo], seed: UInt64) -> [SampleInfo] {
+        var result = samples.sorted { $0.id.uuidString < $1.id.uuidString }
+        guard result.count > 1 else { return result }
+        var random = FlyRandom(state: seed)
+        for index in stride(from: result.count - 1, through: 1, by: -1) {
+            result.swapAt(index, Int(random.next() % UInt64(index + 1)))
+        }
+        return result
+    }
+
     // MARK: - Properties
     
     private let context: ModelContext
-    private let fileManager = FeatureFileManager() // Use local instance to avoid actor isolation issues
     
     // MARK: - Initialization
     
@@ -54,49 +69,44 @@ actor TrainingDataPipeline {
     ///   - batchSize: Number of samples per batch
     ///   - shuffle: Whether to shuffle the data before batching
     /// - Returns: An async stream of TrainingBatch
-    func batchStream(samples: [SampleInfo], batchSize: Int, shuffle: Bool = true, augment: Bool = false) -> AsyncStream<TrainingBatch> {
+    func batchStream(samples: [SampleInfo], batchSize: Int, shuffle: Bool = true, augment: Bool = false, temporalAugment: Bool = true, shuffleSeed: UInt64? = nil,
+                     waitForWork: (@Sendable () async -> Bool)? = nil) -> AsyncStream<TrainingBatch> {
         AsyncStream { continuation in
-            Task {
+            let producer = Task {
                 var processingSamples = samples
                 if shuffle {
-                    processingSamples.shuffle()
+                    if let shuffleSeed { processingSamples = Self.seededOrder(processingSamples, seed: shuffleSeed) }
+                    else { processingSamples.shuffle() }
                 }
                 
                 // Process in chunks (Manual stride)
                 var startIndex = 0
                 while startIndex < processingSamples.count {
+                    guard !Task.isCancelled else { break }
+                    if let waitForWork, !(await waitForWork()) { break }
                     let endIndex = min(startIndex + batchSize, processingSamples.count)
                     let batchSamples = processingSamples[startIndex..<endIndex]
                     startIndex = endIndex
                     
                     // Parallel Load & Process
                     // Use TaskGroup to load files and process CPU tasks concurrently
-                    let batchData: [(inputs: [Float], targets: [Float], id: UUID)] = await withTaskGroup(of: (inputs: [Float], targets: [Float], id: UUID)?.self) { group in
+                    let batchData: [(inputs: [Float], targets: [Float], label: Int?, id: UUID)] = await withTaskGroup(of: (inputs: [Float], targets: [Float], label: Int?, id: UUID)?.self) { group in
                         for sample in batchSamples {
                             group.addTask {
-                                // Load (Async I/O)
-                                // Note: we call a non-actor helper or actor method. 
-                                // Since 'self' is an actor, 'await loadFeatures' hops to actor.
-                                // BUT loadFeatures does I/O.
-                                // To truly parallelize I/O, 'fileManager' should be used directly if possible or 'loadFeatures' should be nonisolated.
-                                // 'fileManager' is let, but 'FeatureFileManager' is a struct (in latest code probably?) or actor?
-                                // If FeatureFileManager is a struct/class not bound to actor, we can use it directly?
-                                // In Line 41: private let fileManager = FeatureFileManager()
-                                // Using 'self.fileManager' allows access.
-                                
-                                // Let's try calling the helper. Even if it hops, if it awaits I/O, it suspends, allowing others to run.
                                 guard let features = await self.loadFeatures(at: sample.featurePath), !features.isEmpty else {
                                     return nil
                                 }
                                 
-                                // Process (CPU) - NONISOLATED call, runs on this Task's thread pool
-                                let processedInput = self.processFeatures(features, augment: augment)
+                                // Process (CPU)
+                                let processedInput = self.processFeatures(features, augment: augment, temporalAugment: temporalAugment)
                                 
-                                return (processedInput, sample.embedding, sample.id)
+
+                                
+                                return (processedInput, sample.embedding, sample.labelIndex, sample.id)
                             }
                         }
                         
-                        var results: [(inputs: [Float], targets: [Float], id: UUID)] = []
+                        var results: [(inputs: [Float], targets: [Float], label: Int?, id: UUID)] = []
                         for await result in group {
                             if let val = result {
                                 results.append(val)
@@ -106,35 +116,27 @@ actor TrainingDataPipeline {
                     }
                     
                     if batchData.isEmpty { continue }
+                    guard !Task.isCancelled else { break }
+                    if let waitForWork, !(await waitForWork()) { break }
                     
                     // Separate into columns
                     let inputs = batchData.map { $0.inputs }
                     let targets = batchData.map { $0.targets }
+                    let labelIndices = batchData.map { $0.label }
                     let ids = batchData.map { $0.id }
                     
-                    let batch = createBatch(inputs: inputs, targets: targets, ids: ids)
+                    let batch = createBatch(inputs: inputs, targets: targets, labels: labelIndices, ids: ids)
                     continuation.yield(batch)
                 }
                 
                 continuation.finish()
             }
+            continuation.onTermination = { @Sendable _ in producer.cancel() }
         }
-    }
-    
-    // Deprecated for cross-actor usage, kept for internal or single-actor context
-    func batchStream(videoSamples: [VideoSample], batchSize: Int, shuffle: Bool = true) -> AsyncStream<TrainingBatch> {
-        // Convert to SampleInfo if possible? 
-        // Cannot access properties of non-sendable class comfortably here if passed from another actor.
-        // We will ignore this method for the training loop and use the struct-based one.
-        AsyncStream { continuation in continuation.finish() }
     }
     
     // MARK: - Private Processing
     
-    private func loadFeatures(for featureSet: FeatureSet) async -> [FrameFeatures]? {
-        await loadFeatures(at: URL(fileURLWithPath: featureSet.filePath))
-    }
-
     private func loadFeatures(at url: URL) async -> [FrameFeatures]? {
         do {
             // FIX: Load directly from absolute URL. 
@@ -148,118 +150,46 @@ actor TrainingDataPipeline {
         }
     }
     
-    /// Converts raw [FrameFeatures] into a flat array of floats with Temporally Resampling and Augmentation
-    /// Format: [TotalFrames * FeatureDim] (Row-major compatible)
-    /// Converts raw [FrameFeatures] into a flat array of floats with Temporally Resampling and Augmentation
-    /// Format: [TotalFrames * FeatureDim] (Row-major compatible)
-    nonisolated private func processFeatures(_ frames: [FrameFeatures], augment: Bool) -> [Float] {
-        // 1. Temporal Normalization (Framerate Independence)
-        // Instead of truncating/padding, we resample to exactly maxFrames.
-        var processedFrames = TimeResampler.resample(frames, targetCount: Self.maxFrames)
-        
-        // 2. Augmentation (Geometric Robustness)
-        if augment {
-            // PoseAugmenter is thread-safe (static structs)
-            processedFrames = PoseAugmenter.augment(frames: processedFrames)
-        }
-        
-        // 3. Flatten (Serialize)
-        var flatData = [Float]()
-        flatData.reserveCapacity(Self.maxFrames * Self.featureDim)
-        
-        for frame in processedFrames {
-            flatData.append(contentsOf: serializeFrame(frame))
-        }
-        
-        // Note: Resampler guarantees count == maxFrames, so no padding needed usually.
-        // But safeguard just in case:
-        let currentCount = flatData.count
-        let expectedCount = Self.maxFrames * Self.featureDim
-        
-        if currentCount < expectedCount {
-             flatData.append(contentsOf: Array(repeating: 0.0, count: expectedCount - currentCount))
-        }
-        
-        return flatData
+    nonisolated private func processFeatures(_ frames: [FrameFeatures], augment: Bool, temporalAugment: Bool) -> [Float] {
+        PoseSequencePreprocessor.process(frames, augment: augment, temporalAugment: temporalAugment)
     }
-    
-    /// Serializes a single frame into [Float] (180 values) with normalization (centering)
-    nonisolated private func serializeFrame(_ frame: FrameFeatures) -> [Float] {
-        var params = [Float]()
-        params.reserveCapacity(Self.featureDim) // 180
-        
-        // 1. Find Center (Neck) to normalize position
-        // This makes the model invariant to where the person is standing in the frame
-        var offsetX: Float = 0
-        var offsetY: Float = 0
-        
-        if let neck = frame.body.first(where: { $0.id == "neck" }) ?? frame.body.first(where: { $0.id == "nose" }) {
-            offsetX = neck.x
-            offsetY = neck.y
-        }
-        
-        // Helper to append points, applying offset
-        func appendPoints(_ points: [UnifiedKeypoint]?, expected: Int) {
-            if let pts = points {
-                for p in pts {
-                    // Normalize: Center around 0.5 (relative to neck)
-                    // If p.x is 0.6 and neck is 0.5 -> new x is 0.6 - 0.5 = 0.1.
-                    // We might want to keep it in 0...1 range or just centered around 0.
-                    // Let's center around 0.
-                    let nx = p.x - offsetX
-                    let ny = p.y - offsetY
-                    
-                    params.append(nx)
-                    params.append(ny)
-                    params.append(p.confidence)
-                }
-                // If detected points < expected (e.g. occlusion?), pad remaining
-                let extractedCount = pts.count
-                if extractedCount < expected {
-                    let missing = expected - extractedCount
-                    params.append(contentsOf: Array(repeating: 0.0, count: missing * 3))
-                }
-            } else {
-                // Entire group missing
-                params.append(contentsOf: Array(repeating: 0.0, count: expected * 3))
-            }
-        }
-        
-        // Body (18 points)
-        appendPoints(frame.body, expected: 18)
-        
-        // Left Hand (21 points)
-        appendPoints(frame.leftHand, expected: 21)
-        
-        // Right Hand (21 points)
-        appendPoints(frame.rightHand, expected: 21)
-        
-        // Total should be exactly 180. If model has different counts, this needs adjustment.
-        // Vision Pose has specific counts. We assume UnifiedKeypoint input is normalized.
-        
-        // Ensure strictly featureDim size (truncate or pad if logic logic was off)
-        if params.count > Self.featureDim {
-            return Array(params.prefix(Self.featureDim))
-        } else if params.count < Self.featureDim {
-            return params + Array(repeating: 0.0, count: Self.featureDim - params.count)
-        }
-        
-        return params
-    }
-    
-    private func createBatch(inputs: [[Float]], targets: [[Float]], ids: [UUID]) -> TrainingBatch {
+
+    /// Target embedding dimension - must match model outputDim (384 for InferenceEngine compatibility)
+    static let targetEmbeddingDim = 384
+
+    private func createBatch(inputs: [[Float]], targets: [[Float]], labels: [Int?], ids: [UUID]) -> TrainingBatch {
         // Inputs: [Batch, Time * Features] -> Reshape [Batch, Time, Features]
         let flatInputs = inputs.flatMap { $0 }
         let batchSize = inputs.count
-        
+
         // MLXArray init(array, shape) -- no labels
         let inputTensor = MLXArray(flatInputs, [batchSize, Self.maxFrames, Self.featureDim])
-        
+
         // Targets: [Batch, EmbeddingDim]
-        let flatTargets = targets.flatMap { $0 }
-        let embeddingDim = targets.first?.count ?? 0
-        let targetTensor = MLXArray(flatTargets, [batchSize, embeddingDim])
-        
-        return TrainingBatch(inputs: inputTensor, targets: targetTensor, videoIds: ids)
+        // Pad or truncate embeddings to match model output dimension (384)
+        let paddedTargets: [[Float]] = targets.map { embedding in
+            if embedding.count < Self.targetEmbeddingDim {
+                // Pad with zeros
+                return embedding + Array(repeating: 0.0, count: Self.targetEmbeddingDim - embedding.count)
+            } else if embedding.count > Self.targetEmbeddingDim {
+                // Truncate
+                return Array(embedding.prefix(Self.targetEmbeddingDim))
+            }
+            return embedding
+        }
+
+        let flatTargets = paddedTargets.flatMap { $0 }
+        let targetTensor = MLXArray(flatTargets, [batchSize, Self.targetEmbeddingDim])
+
+        // Labels: [Batch]
+        var labelTensor: MLXArray? = nil
+        // If ANY label is missing, we might assume embedding mode, but good to handle mixed safely.
+        // For now, assume if one has label, all should.
+        let validLabels = labels.compactMap { $0 }
+        if validLabels.count == batchSize {
+            labelTensor = MLXArray(validLabels.map { Int32($0) })
+        }
+
+        return TrainingBatch(inputs: inputTensor, targets: targetTensor, videoIds: ids, labels: labelTensor)
     }
 }

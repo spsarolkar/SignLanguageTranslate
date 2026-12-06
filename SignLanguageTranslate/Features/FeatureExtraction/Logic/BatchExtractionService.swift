@@ -24,7 +24,15 @@ class BatchExtractionService: ObservableObject {
     private var lastPauseTime: Date?
     
     private var extractionTask: Task<Void, Never>?
+    private var extractionID: UUID?
+    @Published private var liveRuns = Set<UUID>()
+    var hasLiveWork: Bool { !liveRuns.isEmpty }
+    private let keepAwake: TrainingKeepAwake
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+
+    init(keepAwake: TrainingKeepAwake = .shared) {
+        self.keepAwake = keepAwake
+    }
     
     struct ExecutionMetrics: Equatable {
         let startTime: Date
@@ -67,18 +75,25 @@ class BatchExtractionService: ObservableObject {
     }
     
     /// Start batch extraction for all videos
-    func extractAll(
+    @discardableResult func extractAll(
         videos: [VideoSample],
         model: ExtractionModel,
         modelContext: ModelContext
-    ) {
+    ) -> Bool {
+        let runID = UUID()
+        guard !hasLiveWork, DeviceComputeLease.shared.acquire(runID) else {
+            backgroundDebugInfo = DeviceComputeError.busy.localizedDescription
+            return false
+        }
         // Cancel any existing extraction
         cancel()
+        extractionID = runID
+        liveRuns.insert(runID)
         
         // Begin Background Task & Audio
         beginBackgroundTask()
         audioPlayer.start() // Start silent audio to keep app alive
-        UIApplication.shared.isIdleTimerDisabled = true
+        keepAwake.acquire(runID)
         
         // Reset state
         isExtracting = true
@@ -97,22 +112,26 @@ class BatchExtractionService: ObservableObject {
         )
         
         extractionTask = Task {
-            await performBatchExtraction(videos: videos, model: model, modelContext: modelContext)
+            defer { liveRuns.remove(runID); DeviceComputeLease.shared.release(runID) }
+            await performBatchExtraction(videos: videos, model: model, modelContext: modelContext, runID: runID)
             
             // Cleanup
             await MainActor.run {
-                self.cleanup()
+                self.cleanup(for: runID)
             }
         }
+        return true
     }
     
     /// Cancel ongoing extraction
     func cancel() {
         extractionTask?.cancel()
-        cleanup()
+        if let extractionID { cleanup(for: extractionID) }
     }
     
-    private func cleanup() {
+    private func cleanup(for runID: UUID) {
+        guard extractionID == runID else { return }
+        extractionID = nil
         extractionTask = nil
         isExtracting = false
         progress = nil
@@ -122,7 +141,7 @@ class BatchExtractionService: ObservableObject {
         pausedDuration = 0
         
         audioPlayer.stop()
-        UIApplication.shared.isIdleTimerDisabled = false
+        keepAwake.release(runID)
         endBackgroundTask()
     }
     
@@ -190,7 +209,8 @@ class BatchExtractionService: ObservableObject {
     private func performBatchExtraction(
         videos: [VideoSample],
         model: ExtractionModel,
-        modelContext: ModelContext
+        modelContext: ModelContext,
+        runID: UUID
     ) async {
         let service = VideoFeatureExtractionService()
         let fileManager = FeatureFileManager()
@@ -200,13 +220,11 @@ class BatchExtractionService: ObservableObject {
         // Loop videos
         for (index, video) in videos.enumerated() {
             // Check cancellation
-            guard !Task.isCancelled else {
-                await MainActor.run { cleanup() }
-                return
-            }
+            guard !Task.isCancelled, extractionID == runID else { return }
             
             // Handle Paused State
             while isPaused {
+                guard !Task.isCancelled, extractionID == runID else { return }
                 try? await Task.sleep(nanoseconds: 500_000_000) // 0.5s check
             }
             // Check cancellation again after resume
@@ -230,24 +248,20 @@ class BatchExtractionService: ObservableObject {
             // Debug check
             // print("checking \(currentVideo.fileName): \(currentVideo.featureSets.count) sets. Identifiers: \(currentVideo.featureSets.map(\.modelName))")
 
-            // Smart Skip with File Validation
-            if let existingSet = currentVideo.featureSets.first(where: { $0.modelName == model.rawValue }) {
-                if existingSet.fileExists {
-                    print("[BatchExtraction] Skipping \(currentVideo.fileName) - Already has \(model.rawValue) (File Verified)")
-                    await MainActor.run {
-                        self.progress = Progress(
-                            completed: index + 1,
-                            total: videos.count,
-                            currentVideoName: currentVideo.fileName
-                        )
-                    }
-                    continue
-                } else {
-                    print("[BatchExtraction] File missing for \(currentVideo.fileName) (\(existingSet.filePath)). Removing stale record and re-extracting.")
-                    // Remove stale record
-                    modelContext.delete(existingSet)
-                    try? modelContext.save()
+            // Empty JSON left by older versions must be retried, not skipped.
+            let existingSets = currentVideo.featureSets.filter { $0.modelName == model.rawValue }
+            if existingSets.contains(where: {
+                fileManager.canReuseFeatures(at: $0.filePath, frameCount: $0.frameCount)
+            }) {
+                print("[BatchExtraction] Skipping \(currentVideo.fileName) - Already has \(model.rawValue) (File Verified)")
+                await MainActor.run {
+                    self.progress = Progress(
+                        completed: index + 1,
+                        total: videos.count,
+                        currentVideoName: currentVideo.fileName
+                    )
                 }
+                continue
             }
             
             // Update current video
@@ -272,7 +286,7 @@ class BatchExtractionService: ObservableObject {
                 }
                 
                 // Extract
-                let features = try await service.extractFeatures(from: videoURL)
+                let features = try await service.extractFeatures(from: videoURL, leaseOwner: runID)
                 let outputPath = try fileManager.saveFeatures(
                     features,
                     forVideoPath: video.localPath,
@@ -280,20 +294,21 @@ class BatchExtractionService: ObservableObject {
                 )
                 
                 // Save to database
-                await MainActor.run {
+                try await MainActor.run {
                     let featureSet = FeatureSet(
                         modelName: model.rawValue,
                         filePath: outputPath,
                         frameCount: features.count
                     )
-                    featureSet.videoSample = video
-                    modelContext.insert(featureSet)
-                    
-                    do {
-                        try modelContext.save()
-                    } catch {
-                        print("[BatchExtraction] Failed to save FeatureSet: \(error)")
+                    // Replace stale records only after nonempty features were
+                    // written successfully. Original videos are never changed.
+                    for oldSet in existingSets {
+                        currentVideo.featureSets.removeAll { $0.id == oldSet.id }
+                        modelContext.delete(oldSet)
                     }
+                    featureSet.videoSample = currentVideo
+                    modelContext.insert(featureSet)
+                    try modelContext.save()
                     
                     // Update Metrics
                     processedCount += 1
@@ -352,6 +367,7 @@ class BatchExtractionService: ObservableObject {
         
         // Extraction complete
         await MainActor.run {
+            guard self.extractionID == runID else { return }
             // Show completion state
             self.progress = Progress(
                 completed: videos.count,
@@ -369,7 +385,7 @@ class BatchExtractionService: ObservableObject {
             Task {
                 try? await Task.sleep(nanoseconds: 5_000_000_000) // 5 seconds visibility
                 await MainActor.run {
-                    self.cleanup()
+                    self.cleanup(for: runID)
                 }
             }
         }

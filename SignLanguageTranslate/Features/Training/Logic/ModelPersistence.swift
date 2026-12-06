@@ -30,6 +30,8 @@ actor ModelPersistence {
         let step: Int
         let loss: Float?
         let modelVersion: String
+        var specification: CheckpointModelSpecification? = nil
+        var weightsSHA256: String? = nil
     }
 
     enum PersistenceError: LocalizedError {
@@ -86,14 +88,20 @@ actor ModelPersistence {
         epoch: Int,
         step: Int,
         loss: Float?,
-        name: String = "checkpoint"
+        name: String = "checkpoint",
+        classNames: [String] = []
     ) async throws -> URL {
+        guard let actualModel = wrapper._model as? SignLanguageModel, actualModel.config == config else {
+            throw PersistenceError.configMismatch
+        }
+        let specification = CheckpointModelSpecification(config: actualModel.config, classNames: classNames)
+        _ = try specification.validatedConfig()
         let checkpointDir = modelsDirectory.appendingPathComponent(name)
         try FileManager.default.createDirectory(at: checkpointDir, withIntermediateDirectories: true)
 
         // Save weights using MLX's save function
         let weightsURL = checkpointDir.appendingPathComponent("weights.safetensors")
-        let parameters = wrapper.trainableParameters()
+        let parameters = wrapper.parameters()
         try saveArrays(parameters.flattened(), url: weightsURL)
 
         // Save config and metadata
@@ -104,12 +112,14 @@ actor ModelPersistence {
             epoch: epoch,
             step: step,
             loss: loss,
-            modelVersion: "1.0"
+            modelVersion: "2.0",
+            specification: specification,
+            weightsSHA256: try CheckpointCompatibility.fingerprint(weightsURL)
         )
 
         let metadataURL = checkpointDir.appendingPathComponent("checkpoint.json")
         let metadataData = try JSONEncoder().encode(checkpoint)
-        try metadataData.write(to: metadataURL)
+        try metadataData.write(to: metadataURL, options: .atomic)
 
         print("[ModelPersistence] Saved checkpoint to: \(checkpointDir.path)")
         print("[ModelPersistence] Epoch: \(epoch), Step: \(step), Loss: \(loss ?? -1)")
@@ -135,38 +145,102 @@ actor ModelPersistence {
     // MARK: - Load
 
     /// Load model from checkpoint directory
-    func loadModel(from checkpointDir: URL) async throws -> (SignLanguageModel, SignLanguageModelConfig, ModelCheckpoint) {
-        // Load metadata
-        let metadataURL = checkpointDir.appendingPathComponent("checkpoint.json")
-        guard FileManager.default.fileExists(atPath: metadataURL.path) else {
-            throw PersistenceError.fileNotFound(metadataURL)
+    func loadModel(from url: URL, legacyTrainingConfig: Data? = nil) async throws -> (SignLanguageModel, SignLanguageModelConfig, ModelCheckpoint) {
+        var isDirectory: ObjCBool = false
+        let directory = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
+        let metadataURL = directory ? url.appendingPathComponent("checkpoint.json") : url
+        let parent = metadataURL.deletingLastPathComponent()
+        let basename = metadataURL.deletingPathExtension().lastPathComponent
+        let weightsURL = directory ? url.appendingPathComponent("weights.safetensors") :
+            parent.appendingPathComponent(basename.hasSuffix("_metadata") ?
+                String(basename.dropLast("_metadata".count)) + ".safetensors" : basename + ".safetensors")
+        guard FileManager.default.fileExists(atPath: metadataURL.path) else { throw PersistenceError.fileNotFound(metadataURL) }
+        guard FileManager.default.fileExists(atPath: weightsURL.path) else { throw PersistenceError.fileNotFound(weightsURL) }
+        let shapes = try CheckpointCompatibility.readShapes(at: weightsURL)
+        let decoder = JSONDecoder()
+        let data = try Data(contentsOf: metadataURL)
+        let checkpoint: ModelCheckpoint
+        let savedConfig: SignLanguageModelConfig
+        if let standard = try? decoder.decode(ModelCheckpoint.self, from: data) {
+            checkpoint = standard
+            savedConfig = try decoder.decode(SignLanguageModelConfig.self, from: standard.configJSON)
+        } else {
+            guard let values = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let epoch = values["epoch"] as? Int, epoch >= 0,
+                  let timestamp = values["timestamp"] as? String,
+                  let date = ISO8601DateFormatter().date(from: timestamp),
+                  (values["value"] as? Float)?.isFinite != false else { throw PersistenceError.invalidFormat }
+            let loss = values["value"] as? Float
+            let specification = try values["specification"].map {
+                try decoder.decode(CheckpointModelSpecification.self, from: JSONSerialization.data(withJSONObject: $0))
+            }
+            if let specification { _ = try specification.validatedConfig() }
+            let configData = try Data(contentsOf: parent.appendingPathComponent("config.json"))
+            savedConfig = try decoder.decode(SignLanguageModelConfig.self, from: configData)
+            checkpoint = ModelCheckpoint(configJSON: configData, timestamp: date, epoch: epoch,
+                                         step: 0, loss: loss, modelVersion: "legacy-flat",
+                                         specification: specification, weightsSHA256: values["weightsSHA256"] as? String)
         }
-
-        let metadataData = try Data(contentsOf: metadataURL)
-        let checkpoint = try JSONDecoder().decode(ModelCheckpoint.self, from: metadataData)
-
-        // Decode config
-        let config = try JSONDecoder().decode(SignLanguageModelConfig.self, from: checkpoint.configJSON)
-
-        // Create model with config
+        if let digest = checkpoint.weightsSHA256 {
+            guard try CheckpointCompatibility.fingerprint(weightsURL) == digest else {
+                throw CheckpointCompatibility.Error.incompatible("Checkpoint weights do not match their metadata; an interrupted save may have occurred.")
+            }
+        } else if checkpoint.specification != nil {
+            throw CheckpointCompatibility.Error.incompatible("Versioned checkpoint is missing its weights digest.")
+        }
+        let specificationURL = parent.appendingPathComponent("model-specification.json")
+        let recordedSpecification = try checkpoint.specification ??
+            (FileManager.default.fileExists(atPath: specificationURL.path) ?
+                decoder.decode(CheckpointModelSpecification.self, from: Data(contentsOf: specificationURL)) : nil)
+        let specification: CheckpointModelSpecification
+        let recovered: Bool
+        if let recordedSpecification {
+            guard checkpoint.weightsSHA256 != nil else {
+                throw CheckpointCompatibility.Error.incompatible("Versioned checkpoint is missing its weights digest.")
+            }
+            let config = try recordedSpecification.validatedConfig()
+            guard config == savedConfig else { throw PersistenceError.configMismatch }
+            specification = recordedSpecification
+            recovered = false
+        } else {
+            guard let legacyTrainingConfig else {
+                throw CheckpointCompatibility.Error.incompatible("This older checkpoint needs its original training-run configuration for verified recovery. Select it under Configuration → Run to Resume.")
+            }
+            let classesURL = parent.appendingPathComponent("classes.json")
+            let classes = FileManager.default.fileExists(atPath: classesURL.path) ?
+                try decoder.decode([String].self, from: Data(contentsOf: classesURL)) : []
+            let config = try CheckpointCompatibility.legacyConfig(recordedTraining: legacyTrainingConfig, classNames: classes)
+            specification = CheckpointModelSpecification(config: config, classNames: classes)
+            recovered = true
+        }
+        let config = try specification.validatedConfig()
         let model = SignLanguageModel(config: config)
+        let wrapper = SignLanguageModuleWrapper(model: model)
+        let expected = Dictionary(uniqueKeysWithValues: wrapper.parameters().flattened().map { ($0.0, $0.1.shape) })
+        try CheckpointCompatibility.validateShapes(expected: expected, actual: shapes)
+        let arrays = try loadArrays(url: weightsURL)
+        try CheckpointCompatibility.validateShapes(expected: expected, actual: arrays.mapValues { $0.shape })
+        try wrapper.update(parameters: ModuleParameters.unflattened(arrays), verify: .all)
+        let resolved = ModelCheckpoint(configJSON: try JSONEncoder().encode(config), timestamp: checkpoint.timestamp,
+                                       epoch: checkpoint.epoch, step: checkpoint.step, loss: checkpoint.loss,
+                                       modelVersion: recovered ? "legacy-recovered-v1" : checkpoint.modelVersion,
+                                       specification: specification, weightsSHA256: checkpoint.weightsSHA256)
+        print("[ModelPersistence] Verified all \(expected.count) parameters; legacy recovery: \(recovered)")
+        return (model, config, resolved)
+    }
 
-        // Load weights
-        let weightsURL = checkpointDir.appendingPathComponent("weights.safetensors")
-        guard FileManager.default.fileExists(atPath: weightsURL.path) else {
-            throw PersistenceError.fileNotFound(weightsURL)
-        }
+    /// Resume must use a committed full epoch when present, never silently drop corrupt state.
+    func continuationCheckpointURL() throws -> URL? {
+        try TrainingResumeBundle.latest(in: modelsDirectory) ?? preferredCheckpointURL()
+    }
 
-        let loadedParams = try loadArrays(url: weightsURL)
-
-        // Apply loaded parameters to model
-        // Note: This requires matching the parameter keys
-        try applyParameters(loadedParams, to: model)
-
-        print("[ModelPersistence] Loaded checkpoint from: \(checkpointDir.path)")
-        print("[ModelPersistence] Epoch: \(checkpoint.epoch), Loss: \(checkpoint.loss ?? -1)")
-
-        return (model, config, checkpoint)
+    /// Metadata selection does not allocate a model or touch tensor values.
+    func preferredCheckpointURL() -> URL? {
+        let best = modelsDirectory.appendingPathComponent("best")
+        if FileManager.default.fileExists(atPath: best.path) { return best }
+        let flat = modelsDirectory.appendingPathComponent("best_metadata.json")
+        if FileManager.default.fileExists(atPath: flat.path) { return flat }
+        return listCheckpoints().first?.url
     }
 
     /// Load the latest checkpoint
@@ -180,7 +254,8 @@ actor ModelPersistence {
 
     // MARK: - List Checkpoints
 
-    struct CheckpointInfo {
+    struct CheckpointInfo: Identifiable, Hashable, Sendable {
+        var id: URL { url }
         let url: URL
         let epoch: Int
         let step: Int
@@ -191,33 +266,92 @@ actor ModelPersistence {
     /// List all available checkpoints sorted by timestamp (newest first)
     func listCheckpoints() -> [CheckpointInfo] {
         let fm = FileManager.default
+        print("[ModelPersistence] Listing checkpoints in: \(modelsDirectory.path)")
+        
         guard let contents = try? fm.contentsOfDirectory(
             at: modelsDirectory,
             includingPropertiesForKeys: [.isDirectoryKey]
         ) else {
+            print("[ModelPersistence] Failed to list contents or directory is empty.")
             return []
         }
+        
+        print("[ModelPersistence] Found \(contents.count) items: \(contents.map { $0.lastPathComponent })")
 
-        return contents.compactMap { url in
+        var validCheckpoints: [CheckpointInfo] = contents.compactMap { url in
             let metadataURL = url.appendingPathComponent("checkpoint.json")
-            guard let data = try? Data(contentsOf: metadataURL),
-                  let checkpoint = try? JSONDecoder().decode(ModelCheckpoint.self, from: data) else {
+            
+            // Check existence
+            if !fm.fileExists(atPath: metadataURL.path) {
+                // Not a checkpoint folder (might be a file or random folder)
+                // print("[ModelPersistence] No checkpoint.json in \(url.lastPathComponent)") 
                 return nil
             }
+            
+            do {
+                let data = try Data(contentsOf: metadataURL)
+                let checkpoint = try JSONDecoder().decode(ModelCheckpoint.self, from: data)
+                return CheckpointInfo(
+                    url: url,
+                    epoch: checkpoint.epoch,
+                    step: checkpoint.step,
+                    loss: checkpoint.loss,
+                    timestamp: checkpoint.timestamp
+                )
+            } catch {
+                print("[ModelPersistence] Failed to decode metadata for \(url.lastPathComponent): \(error)")
+                return nil
+            }
+        }
+        
+        if let url = try? TrainingResumeBundle.latest(in: modelsDirectory),
+           let data = try? Data(contentsOf: url),
+           let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let epoch = info["epoch"] as? Int {
+            validCheckpoints.append(CheckpointInfo(url: url, epoch: epoch, step: 0,
+                loss: info["value"] as? Float,
+                timestamp: ISO8601DateFormatter().date(from: info["timestamp"] as? String ?? "") ?? .distantPast))
+        }
 
-            return CheckpointInfo(
-                url: url,
-                epoch: checkpoint.epoch,
-                step: checkpoint.step,
-                loss: checkpoint.loss,
-                timestamp: checkpoint.timestamp
-            )
-        }.sorted { $0.timestamp > $1.timestamp }
+        // FLAT FILE SCANNING (New)
+        // Scan for *_metadata.json files in the root directory
+        if let files = try? fm.contentsOfDirectory(at: modelsDirectory, includingPropertiesForKeys: nil) {
+            let jsonFiles = files.filter { $0.pathExtension == "json" && $0.lastPathComponent.hasSuffix("_metadata.json") }
+            
+            let flatCheckpoints: [CheckpointInfo] = jsonFiles.compactMap { url in
+                 // Decode simple metadata
+                 guard let data = try? Data(contentsOf: url),
+                       let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                     return nil
+                 }
+                 
+                 let epoch = dict["epoch"] as? Int ?? 0
+                 let loss = dict["value"] as? Float
+                 let timestampStr = dict["timestamp"] as? String
+                 let timestamp = ISO8601DateFormatter().date(from: timestampStr ?? "") ?? Date()
+                 
+                 return CheckpointInfo(
+                    url: url, // CheckpointInfo.url now points to the METADATA FILE
+                    epoch: epoch,
+                    step: 0,
+                    loss: loss,
+                    timestamp: timestamp
+                 )
+            }
+            
+            // Merge valid checkpoints
+            var finalCheckpoints = validCheckpoints
+            finalCheckpoints.append(contentsOf: flatCheckpoints)
+            return finalCheckpoints.sorted { $0.timestamp > $1.timestamp }
+        }
+        
+        return validCheckpoints.sorted { $0.timestamp > $1.timestamp }
     }
 
     /// Delete old checkpoints, keeping the N most recent
     func pruneCheckpoints(keepCount: Int = 5) {
-        let checkpoints = listCheckpoints()
+        // Full-state generations are committed/retained as units by their store.
+        let checkpoints = listCheckpoints().filter { !TrainingResumeBundle.isFullState($0.url) }
         guard checkpoints.count > keepCount else { return }
 
         let toDelete = checkpoints.dropFirst(keepCount)
@@ -244,14 +378,7 @@ actor ModelPersistence {
         return try MLX.loadArrays(url: url)
     }
 
-    private func applyParameters(_ params: [String: MLXArray], to model: SignLanguageModel) throws {
-        // Get the wrapper to access parameters
-        let wrapper = SignLanguageModuleWrapper(model: model)
 
-        // Use MLX's update mechanism
-        // This matches parameter keys from the saved dictionary
-        wrapper.update(parameters: ModuleParameters(values: params as! [String : NestedItem<String, MLXArray>]))
-    }
 }
 
 // MARK: - Best Model Tracking
@@ -288,9 +415,9 @@ extension ModelPersistence {
     /// Load the best model
     func loadBestModel() async throws -> (SignLanguageModel, SignLanguageModelConfig, ModelCheckpoint)? {
         let bestDir = modelsDirectory.appendingPathComponent("best")
-        guard FileManager.default.fileExists(atPath: bestDir.path) else {
-            return nil
-        }
-        return try await loadModel(from: bestDir)
+        if FileManager.default.fileExists(atPath: bestDir.path) { return try await loadModel(from: bestDir) }
+        let flat = modelsDirectory.appendingPathComponent("best_metadata.json")
+        if FileManager.default.fileExists(atPath: flat.path) { return try await loadModel(from: flat) }
+        return nil
     }
 }

@@ -1,26 +1,14 @@
 import SwiftUI
 
-/// Row view for displaying a dataset in a list.
-///
-/// Shows:
-/// - Large icon based on DatasetType
-/// - Dataset name (bold)
-/// - Short description or sample count
-/// - Status badge (color-coded)
-/// - Progress indicator if downloading
-/// - File size info
-/// - Chevron for navigation
-///
-/// Supports:
-/// - Context menus (right-click)
-/// - Highlight state for selection
-/// - Smooth animations for progress updates
-/// - Accessibility labels
+/// Compact source card with real progress, mono metadata and a quiet selected
+/// surface. Download/delete context actions are retained from the dataset list.
 struct DatasetRowView: View {
 
     // MARK: - Properties
 
     let dataset: Dataset
+    var selected = false
+    var localVideoCount: Int? = nil
     var onStartDownload: (() -> Void)?
     var onPauseDownload: (() -> Void)?
     var onCancelDownload: (() -> Void)?
@@ -29,43 +17,33 @@ struct DatasetRowView: View {
     // MARK: - Body
 
     var body: some View {
-        HStack(spacing: 12) {
-            // Dataset icon
-            DatasetIconView(type: dataset.datasetType, size: .medium)
-
-            // Main content
-            VStack(alignment: .leading, spacing: 4) {
-                // Title row
-                HStack {
-                    Text(dataset.name)
-                        .font(.headline)
-
-                    Spacer()
-
-                    DatasetStatusBadge(status: dataset.downloadStatus, mode: .full)
-                }
-
-                // Description
-                Text(dataset.datasetType.description)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-
-                // Progress or info row
-                if dataset.downloadStatus == .downloading {
-                    DatasetProgressIndicatorCompact(dataset: dataset)
-                } else {
-                    infoRow
-                }
+        VStack(alignment: .leading, spacing: Spacing.md) {
+            HStack(alignment: .firstTextBaseline, spacing: Spacing.sm) {
+                Text(dataset.name).font(Typo.headline).foregroundStyle(Palette.textPrimary)
+                Spacer(minLength: 0)
+                Text(dataset.downloadStatus.displayName.uppercased())
+                    .font(Typo.eyebrow)
+                    .foregroundStyle(dataset.downloadStatus == .notStarted ? Palette.textTertiary : statusTint.color)
             }
-
-            // Navigation chevron
-            Image(systemName: "chevron.right")
-                .font(.caption)
-                .fontWeight(.semibold)
-                .foregroundStyle(.tertiary)
+            Text(dataset.datasetType.description)
+                .font(Typo.caption).foregroundStyle(Palette.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            if dataset.downloadStatus == .downloading || dataset.downloadStatus == .paused {
+                HStack {
+                    Text("\(dataset.downloadedParts.formatted()) of \(dataset.totalParts.formatted()) parts")
+                    Spacer(minLength: 0)
+                    Text(dataset.downloadProgress, format: .percent.precision(.fractionLength(0)))
+                }
+                .font(Typo.monoCaption).foregroundStyle(Palette.textSecondary)
+                ProgressBar(value: dataset.downloadProgress, height: Metrics.progressBarHeightFine)
+            }
+            VStack(alignment: .leading, spacing: Spacing.xs) {
+                Text(sampleCountText)
+                Text(sizeText)
+            }
+            .font(Typo.monoCaption).foregroundStyle(Palette.textTertiary)
         }
-        .padding(.vertical, 8)
+        .browserSelectionSurface(selected: selected)
         .contentShape(Rectangle())
         .contextMenu { contextMenuContent }
         .accessibilityElement(children: .combine)
@@ -73,38 +51,21 @@ struct DatasetRowView: View {
         .accessibilityHint("Double tap to view details")
     }
 
-    // MARK: - Info Row
+    // MARK: - Computed Properties
 
-    private var infoRow: some View {
-        HStack(spacing: 8) {
-            // Sample count
-            HStack(spacing: 4) {
-                Image(systemName: "video.fill")
-                Text(sampleCountText)
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-
-            Text("•")
-                .foregroundStyle(.tertiary)
-
-            // Size info
-            HStack(spacing: 4) {
-                Image(systemName: "internaldrive.fill")
-                Text(sizeText)
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-
-            Spacer()
+    private var statusTint: StateTint {
+        switch dataset.downloadStatus {
+        case .completed: return .complete
+        case .downloading, .processing: return .active
+        case .paused: return .queued
+        case .failed: return .failed
+        case .notStarted: return .idle
         }
     }
 
-    // MARK: - Computed Properties
-
     private var sampleCountText: String {
         if dataset.downloadStatus == .completed {
-            return "\(dataset.downloadedSamples.formatted()) samples"
+            return localVideoCount.map { "\($0.formatted()) local clips" } ?? "\(dataset.downloadedSamples.formatted()) samples"
         } else if dataset.totalSamples > 0 {
             return "\(dataset.totalSamples.formatted()) samples"
         } else {
@@ -115,11 +76,11 @@ struct DatasetRowView: View {
     private var sizeText: String {
         switch dataset.downloadStatus {
         case .completed:
-            return dataset.formattedActualStorage
+            return dataset.actualStorageUsed > 0 ? dataset.formattedActualStorage : "Size not recorded"
         case .downloading, .paused:
             return dataset.progressText
         case .notStarted, .failed, .processing:
-            return dataset.formattedTotalSize
+            return dataset.totalBytes > 0 ? dataset.formattedTotalSize : "Not downloaded"
         }
     }
 
@@ -130,7 +91,7 @@ struct DatasetRowView: View {
         if dataset.downloadStatus == .downloading {
             description += ", \(Int(dataset.downloadProgress * 100)) percent complete"
         } else if dataset.downloadStatus == .completed {
-            description += ", \(dataset.downloadedSamples) samples"
+            description += ", \(sampleCountText)"
         }
 
         return description

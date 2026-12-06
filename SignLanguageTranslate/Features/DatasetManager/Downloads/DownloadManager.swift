@@ -60,11 +60,26 @@ final class DownloadManager {
     /// Formatted download rate (e.g., "2.5 MB/s")
     var formattedDownloadRate: String { progressTracker.formattedDownloadRate }
 
-    /// Estimated time remaining
-    var estimatedTimeRemaining: TimeInterval? { progressTracker.estimatedTimeRemaining }
+    /// Estimated time for the whole queue: every task's remaining bytes,
+    /// pending parts included, at the current overall rate. The tracker's own
+    /// estimate only covers parts that have reported progress, so with 3 of
+    /// 44 active it showed the time for those 3 parts.
+    var estimatedTimeRemaining: TimeInterval? {
+        Self.timeRemaining(remainingBytes: totalBytes - downloadedBytes, rate: currentDownloadRate)
+    }
 
-    /// Formatted time remaining (e.g., "2m 30s")
-    var formattedTimeRemaining: String? { progressTracker.formattedTimeRemaining }
+    /// Formatted time remaining (e.g., "2m 30s", "29h 5m")
+    var formattedTimeRemaining: String? {
+        DownloadProgressTracker.formatDuration(estimatedTimeRemaining)
+    }
+
+    /// Seconds to download `remainingBytes` at `rate` bytes/s; nil when
+    /// nothing remains or there is no rate yet. Not capped: a 29-hour
+    /// estimate is shown rather than hidden.
+    nonisolated static func timeRemaining(remainingBytes: Int64, rate: Double) -> TimeInterval? {
+        guard rate > 0, rate.isFinite, remainingBytes > 0 else { return nil }
+        return Double(remainingBytes) / rate
+    }
 
     /// Whether the engine is currently running
     var isEngineRunning: Bool { engine.isRunning }
@@ -299,8 +314,15 @@ final class DownloadManager {
 
     /// Load the INCLUDE dataset manifest and enqueue all download tasks
     /// - Parameter datasetName: Name of the dataset (default "INCLUDE")
+    /// Enqueues INCLUDE parts that are not already queued for `datasetName`,
+    /// so calling it again (Download pressed twice, a zip import) adds nothing.
     func loadINCLUDEManifest(datasetName: String = "INCLUDE") async {
-        let entries = INCLUDEManifest.generateAllEntries()
+        let entries = Self.entriesToEnqueue(
+            INCLUDEManifest.generateAllEntries(),
+            existing: await queue.getAllTasks(),
+            datasetName: datasetName
+        )
+        guard !entries.isEmpty else { return }
         let downloadTasks = entries.map { entry in
             DownloadTask(
                 url: entry.url,
@@ -420,6 +442,21 @@ final class DownloadManager {
 
     func getTasksForCategory(_ category: String) -> [DownloadTask] {
         tasks.filter { $0.category == category }
+    }
+
+    /// All tasks belonging to a dataset ("INCLUDE"), across categories.
+    func getTasksForDataset(_ datasetName: String) -> [DownloadTask] {
+        tasks.filter { $0.datasetName == datasetName }
+    }
+
+    /// Manifest entries whose URL is not yet queued for `datasetName`.
+    nonisolated static func entriesToEnqueue(
+        _ entries: [ManifestEntry],
+        existing: [DownloadTask],
+        datasetName: String
+    ) -> [ManifestEntry] {
+        let queued = Set(existing.filter { $0.datasetName == datasetName }.map(\.url))
+        return entries.filter { !queued.contains($0.url) }
     }
 
     func getTaskGroup(for category: String) -> DownloadTaskGroup? {
